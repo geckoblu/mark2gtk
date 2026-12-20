@@ -1,16 +1,18 @@
 # mark2gtk
 
 GTK 3 applications for Markdown, powered by [mark2](https://github.com/geckoblu/mark2).
-The first application, `mark2view`, opens Markdown files and renders them as HTML.
-It supports opening another document, reloading the current file, relative images,
-and opening links with the system's default application. `mark2edit` is planned
-for a later phase and is not included yet.
+The first application, `mark2view` (also available as `mark2viewer`), opens
+Markdown files and renders them as HTML.
+It supports opening another document, automatically reloading the current file
+when it changes on disk, relative images, and opening links with the system's
+default application. `mark2edit` is planned for a later phase and is not
+included yet.
 
 ## Requirements
 
 - Linux with GTK 3 and WebKitGTK 4.1
 - Python 3.10 or later, PyGObject, `markdown-it-py`, and `mdit-py-plugins`
-- A checkout of mark2 (currently distributed as source, without Python package metadata)
+- mark2 installed for the system Python, or a checkout available on `PYTHONPATH`
 
 On Linux Mint, install the system packages:
 
@@ -25,22 +27,26 @@ required; WebKitGTK 4.0 alone is not sufficient.
 
 ## Run from source
 
-Set `MARK2_DIR` to the location of your mark2 checkout. For example, with
-mark2 and mark2gtk in adjacent directories:
+With the mark2 Debian package installed, run:
 
 ```sh
 cd mark2gtk
-export MARK2_DIR="$(realpath ../mark2)"
-export PYTHONPATH="$MARK2_DIR/src:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
-/usr/bin/python3 -m mark2gtk path/to/document.md
+./src/mark2viewer path/to/document.md
 ```
 
-Omit the filename to open a document using the toolbar. Open external links
-using the system's configured default application. JavaScript is disabled in
-the embedded viewer.
+Omit the filename to open a document using File > Open. Menu icons prefer XApp
+symbolic icons, then standard symbolic icons, then regular theme icons. External
+links open using the system's configured default application. JavaScript is
+disabled in the embedded viewer.
 
-To install the `mark2view` command in a virtual environment that can access
-the system's GTK and Python packages:
+If using a mark2 checkout instead, set `PYTHONPATH` to its `src` directory:
+
+```sh
+export PYTHONPATH="$(realpath ../mark2/src)${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+To install the `mark2view` and `mark2viewer` commands in a virtual environment
+that can access the system's GTK and Python packages:
 
 ```sh
 /usr/bin/python3 -m venv --system-site-packages .venv
@@ -49,16 +55,21 @@ python -m pip install --no-build-isolation --no-deps .
 mark2view path/to/document.md
 ```
 
-The mark2 source directory must still be on `PYTHONPATH` when running the
-installed command. The virtual environment can be reused by activating it in
-later sessions.
+The virtual environment can be reused by activating it in later sessions. If
+using a mark2 checkout, its source directory must still be on `PYTHONPATH`.
 
 ## Tests
 
-With the same `PYTHONPATH` as above:
+With mark2 installed for system Python:
 
 ```sh
-/usr/bin/python3 -m unittest discover -s tests
+PYTHONPATH=src /usr/bin/python3 -m unittest discover -s tests
+```
+
+To lint the source and tests from the project root:
+
+```sh
+pylint src/ tests/
 ```
 
 ## License

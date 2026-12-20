@@ -1,3 +1,5 @@
+"""Tests for Markdown rendering."""
+
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,7 +8,10 @@ from mark2gtk.render import render_file
 
 
 class RenderFileTests(unittest.TestCase):
+    """Test rendering Markdown files."""
+
     def test_renders_mark2_extensions_and_relative_images(self):
+        """Render mark2 extensions and retain relative image paths."""
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "document.md"
             path.write_text(
@@ -20,6 +25,7 @@ class RenderFileTests(unittest.TestCase):
         self.assertIn("Heading", html)
 
     def test_missing_and_invalid_files_raise(self):
+        """Report missing files and invalid UTF-8 input."""
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "document.md"
             with self.assertRaises(FileNotFoundError):

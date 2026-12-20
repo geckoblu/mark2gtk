@@ -5,15 +5,30 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "mark2view",
+            "name": "mark2viewer: README.md (local)",
             "type": "debugpy",
             "request": "launch",
-            "module": "mark2gtk",
+            "program": "${workspaceFolder}/src/mark2viewer",
             "python": "/usr/bin/python3",
             "cwd": "${workspaceFolder}",
+            "args": [
+                "${workspaceFolder}/README.md"
+            ],
             "env": {
-                "PYTHONPATH": "${workspaceFolder}/src:${workspaceFolder}/../mark2/src"
+                "PYTHONPATH": "${workspaceFolder}/../mark2/src"
             },
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "mark2viewer: README.md (system)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/src/mark2viewer",
+            "python": "/usr/bin/python3",
+            "cwd": "${workspaceFolder}",
+            "args": [
+                "${workspaceFolder}/README.md"
+            ],
             "console": "integratedTerminal"
         }
     ]

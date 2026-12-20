@@ -11,6 +11,10 @@ license = {text = "GPL-3.0-only"}
 
 [project.scripts]
 mark2view = "mark2gtk.viewer:main"
+mark2viewer = "mark2gtk.viewer:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pylint.main]
+init-hook = "import sys; sys.path.insert(0, 'src')"

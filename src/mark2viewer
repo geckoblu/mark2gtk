@@ -1,0 +1,6 @@
+#!/usr/bin/python3
+"""Run mark2viewer directly from the source checkout."""
+
+from mark2gtk.viewer import main
+
+raise SystemExit(main())
