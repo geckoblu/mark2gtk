@@ -18,6 +18,37 @@ def settings_path() -> Path:
     return Path(config_home) / "mark2view" / "settings.json"
 
 
+def read_json(path: Path) -> dict:
+    """Read a JSON object, treating a missing file as empty."""
+    try:
+        with path.open(encoding="utf-8") as file:
+            data = json.load(file)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{path.name} must contain a JSON object")
+    return data
+
+
+def write_json(path: Path, data: dict) -> None:
+    """Atomically replace a JSON file while holding the caller's lock."""
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=f".{path.stem}-", delete=False,
+        ) as file:
+            temporary_path = Path(file.name)
+            json.dump(data, file, indent=2, allow_nan=False)
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
 class Settings:
     """Read and update the viewer's configuration file."""
 
@@ -25,13 +56,7 @@ class Settings:
         self.path = path
 
     def _read(self) -> dict:
-        try:
-            with self.path.open(encoding="utf-8") as file:
-                data = json.load(file)
-        except FileNotFoundError:
-            return {}
-        if not isinstance(data, dict):
-            raise ValueError("Settings must be a JSON object")
+        data = read_json(self.path)
         view = data.get("view", {})
         if not isinstance(view, dict):
             raise ValueError("Settings 'view' must be a JSON object")
@@ -43,7 +68,10 @@ class Settings:
     def load_view(self) -> dict[str, bool]:
         """Return the saved view preferences, using visible defaults."""
         view = self._read().get("view", {})
-        return {key: view.get(key, True) for key in ("menubar", "toolbar")}
+        return {
+            key: view.get(key, True)
+            for key in ("menubar", "toolbar")
+        }
 
     def save_view(self, name: ViewSetting, visible: bool) -> None:
         """Atomically update one view preference without losing other settings."""
@@ -56,18 +84,4 @@ class Settings:
             view.setdefault("menubar", True)
             view.setdefault("toolbar", True)
             view[name] = visible
-            temporary_path = None
-            try:
-                with tempfile.NamedTemporaryFile(
-                    mode="w", encoding="utf-8", dir=self.path.parent,
-                    prefix=".settings-", delete=False,
-                ) as file:
-                    temporary_path = Path(file.name)
-                    json.dump(data, file, indent=2)
-                    file.write("\n")
-                    file.flush()
-                    os.fsync(file.fileno())
-                os.replace(temporary_path, self.path)
-            finally:
-                if temporary_path is not None:
-                    temporary_path.unlink(missing_ok=True)
+            write_json(self.path, data)

@@ -27,7 +27,10 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(
                 settings_path(), Path(self.directory.name) / ".config/mark2view/settings.json"
             )
-        self.assertEqual(self.settings.load_view(), {"menubar": True, "toolbar": True})
+        self.assertEqual(
+            self.settings.load_view(),
+            {"menubar": True, "toolbar": True},
+        )
 
     def test_persist_independent_changes_and_preserve_other_settings(self):
         """Update one preference at a time without discarding other values."""
@@ -38,14 +41,28 @@ class SettingsTests(unittest.TestCase):
 
         self.assertEqual(
             json.loads(self.path.read_text(encoding="utf-8")),
-            {"other": 5, "view": {"extra": "kept", "menubar": False, "toolbar": False}},
+            {
+                "other": 5,
+                "view": {
+                    "extra": "kept",
+                    "menubar": False,
+                    "toolbar": False,
+                },
+            },
         )
-        self.assertEqual(self.settings.load_view(), {"menubar": False, "toolbar": False})
+        self.assertEqual(
+            self.settings.load_view(),
+            {"menubar": False, "toolbar": False},
+        )
 
     def test_invalid_settings_are_not_overwritten(self):
         """Reject invalid JSON or view values instead of overwriting them."""
         self.path.parent.mkdir(parents=True)
-        for content in ('{', '{"view": []}', '{"view": {"menubar": "false"}}'):
+        for content in (
+            '{',
+            '{"view": []}',
+            '{"view": {"menubar": "false"}}',
+        ):
             with self.subTest(content=content):
                 self.path.write_text(content, encoding="utf-8")
                 with self.assertRaises(ValueError):

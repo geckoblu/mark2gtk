@@ -1,15 +1,20 @@
 """Tests for the GTK Markdown viewer."""
 
+# pylint: disable=protected-access
+
 import json
 import os
 import tempfile
+import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from mark2gtk.viewer import (
-    Gdk, Gio, Gtk, Viewer, WebKit2, application_icon, main, menu_icon,
+    Gdk, Gio, GLib, Gtk, Viewer, WebKit2, application_icon, main, menu_icon,
 )
+from mark2gtk.view_state import DocumentViewState, WindowState
 
 
 class ApplicationIconTests(unittest.TestCase):
@@ -84,6 +89,8 @@ class ViewerTests(unittest.TestCase):
         window.open_path.assert_called_once_with(Path("document.md"))
         window.show_all.assert_called_once()
         window.restore_view_settings.assert_called_once()
+        calls = [call[0] for call in window.method_calls]
+        self.assertLess(calls.index("open_path"), calls.index("show_all"))
 
     def test_quit_closes_window(self):
         """Close the viewer when Quit is activated."""
@@ -108,6 +115,7 @@ class ViewerTests(unittest.TestCase):
     def test_fullscreen_menu_tracks_window_manager(self):
         """Synchronize fullscreen state when changed outside the menu."""
         window = Mock()
+        window.path = None
         event = Mock(
             changed_mask=Gdk.WindowState.FULLSCREEN,
             new_window_state=Gdk.WindowState.FULLSCREEN,
@@ -124,12 +132,25 @@ class ViewerTests(unittest.TestCase):
     def test_open_uses_file_uri_and_monitors_document_directory(self):
         """Load a document with its file URI and monitor its directory."""
         window = Mock()
+        window.path = None
         window.file_monitor = None
         window.reload_source_id = 0
+        window.open_request = 0
+        window.document_generation = 0
+        window.destroyed = False
+        window.close_pending = False
+        window.state_cache.load.return_value = DocumentViewState()
+        window._capture_position.side_effect = lambda callback: callback()
+        window._display_document.side_effect = lambda *args: Viewer._display_document(
+            window, *args
+        )
         path = Path("/tmp/markdown document.md")
         directory = Mock()
         monitor = directory.monitor_directory.return_value
-        with patch("mark2gtk.viewer.render_file", return_value="<html></html>"):
+        with (
+            patch("mark2gtk.viewer.render_file", return_value="<html></html>"),
+            patch("mark2gtk.viewer.Path.read_text", return_value="# Heading"),
+        ):
             with patch("mark2gtk.viewer.Gio.File.new_for_path", return_value=directory) as new_file:
                 Viewer.open_path(window, path)
         self.assertEqual(window.path, path)
@@ -159,8 +180,17 @@ class ViewerTests(unittest.TestCase):
         window = Mock()
         window.path = Path("/tmp/document.md")
         window.reload_source_id = 12
+        window.open_request = 0
+        window.displayed_request = 0
+        window.document_generation = 0
+        window.destroyed = False
+        window.close_pending = False
+        window._capture_position.side_effect = lambda callback: callback()
 
-        with patch("mark2gtk.viewer.render_file", return_value="<html>updated</html>"):
+        with (
+            patch("mark2gtk.viewer.render_file", return_value="<html>updated</html>"),
+            patch("mark2gtk.viewer.Path.read_text", return_value="# Updated"),
+        ):
             result = Viewer._reload_modified_file(window)  # pylint: disable=protected-access
 
         self.assertFalse(result)
@@ -179,6 +209,37 @@ class ViewerTests(unittest.TestCase):
         self.assertEqual(window.path, Path("/tmp/existing.md"))
         window.webview.load_html.assert_not_called()
         window.show_error.assert_called_once()
+
+    def test_stale_position_callback_does_not_modify_new_document(self):
+        """Ignore an asynchronous scroll result from a previous document."""
+        window = Mock()
+        window.document_ready = True
+        window.path = Path("/tmp/first.md")
+        window.document_generation = 1
+        window.destroyed = False
+        window.document_state = DocumentViewState(reading_position=0.2)
+        completed = Mock()
+
+        Viewer._capture_position(window, completed)
+        callback = window.webview.evaluate_javascript.call_args.args[-2]
+        window.document_generation = 2
+        callback(window.webview, Mock(), None)
+
+        self.assertEqual(window.document_state.reading_position, 0.2)
+        window._save_current_state.assert_not_called()
+        completed.assert_not_called()
+
+    def test_reload_does_not_cancel_a_pending_document_switch(self):
+        """Leave a queued document switch untouched by file-monitor reloads."""
+        window = Mock()
+        window.path = Path("/tmp/current.md")
+        window.open_request = 2
+        window.displayed_request = 1
+
+        self.assertFalse(Viewer._reload_modified_file(window))
+
+        window._capture_position.assert_not_called()
+        window.webview.load_html.assert_not_called()
 
     def test_fragment_stays_in_document_and_other_links_open_externally(self):
         """Keep fragment links local and open other links externally."""
@@ -223,10 +284,372 @@ class ViewMenuTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
         self.addCleanup(directory.cleanup)
-        environment = patch.dict(os.environ, {"XDG_CONFIG_HOME": directory.name})
+        environment = patch.dict(
+            os.environ,
+            {"XDG_CONFIG_HOME": directory.name, "XDG_CACHE_HOME": directory.name},
+        )
         environment.start()
         self.addCleanup(environment.stop)
         self.settings_file = Path(directory.name) / "mark2view" / "settings.json"
+        self.cache_file = Path(directory.name) / "mark2view" / "view-state.json"
+
+    def wait_for(self, predicate):
+        """Process GTK and WebKit callbacks until a condition holds."""
+        context = GLib.MainContext.default()
+        deadline = time.monotonic() + 15
+        while not predicate() and time.monotonic() < deadline:
+            while context.pending():
+                context.iteration(False)
+            time.sleep(0.01)
+        self.assertTrue(predicate(), "Timed out waiting for WebKit")
+
+    def run_script(self, window, script, world="mark2view"):
+        """Evaluate a script and wait for its actual WebKit result."""
+        values = []
+
+        def finished(webview, result, _data):
+            try:
+                values.append(webview.evaluate_javascript_finish(result))
+            except GLib.Error as error:
+                values.append(error)
+
+        window.webview.evaluate_javascript(
+            script, -1, world, None, None, finished, None
+        )
+        self.wait_for(lambda: bool(values))
+        if isinstance(values[0], GLib.Error):
+            raise values[0]
+        return values[0]
+
+    def test_initial_window_is_revealed_only_after_cached_view_is_ready(self):
+        """Hide initial geometry and scrolling transitions on composited desktops."""
+        if not Gdk.Screen.get_default().is_composited():
+            self.skipTest("The desktop does not support transparent windows")
+        document = self.settings_file.parent.parent / "startup.md"
+        document.write_text("# Heading\n\n" + "\n\nParagraph\n" * 500, encoding="utf-8")
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        window.state_cache.save(
+            document,
+            DocumentViewState(
+                False, 1.2, 0.35, window=WindowState(800, 600, 80, 100, True, False)
+            ),
+        )
+        revealed = []
+
+        def opacity_changed(viewer, _property):
+            if Gtk.Widget.get_opacity(viewer) == 1.0:
+                revealed.append((
+                    viewer.document_ready,
+                    bool(viewer.get_window().get_state() & Gdk.WindowState.MAXIMIZED),
+                    viewer.document_state.reading_position,
+                ))
+
+        window.connect("notify::opacity", opacity_changed)
+        window.open_path(document)
+        self.assertFalse(window.get_mapped())
+        self.assertTrue(window.presentation_pending)
+        self.assertEqual(Gtk.Widget.get_opacity(window), 0.0)
+        window.show_all()
+        window.restore_view_settings()
+        self.assertEqual(Gtk.Widget.get_opacity(window), 0.0)
+        self.wait_for(lambda: bool(revealed))
+        self.assertTrue(revealed[0][0])
+        self.assertTrue(revealed[0][1])
+        self.assertAlmostEqual(revealed[0][2], 0.35, delta=0.002)
+        self.assertEqual(window.presentation_source_id, 0)
+        self.assertFalse(window.side_pane.get_visible())
+        self.assertAlmostEqual(window.webview.get_zoom_level(), 1.2)
+        self.assertAlmostEqual(
+            self.run_script(window, "window.mark2viewPosition()").to_double(),
+            0.35, delta=0.002,
+        )
+
+    def test_startup_error_reveals_window_and_cancels_hidden_startup(self):
+        """Do not leave an invisible window after restoration fails."""
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        screen = Mock()
+        screen.is_composited.return_value = True
+        with patch.object(window, "get_screen", return_value=screen):
+            window._prepare_initial_presentation()
+        self.assertEqual(Gtk.Widget.get_opacity(window), 0.0)
+        with (
+            patch.object(window, "show_error") as show_error,
+            self.assertLogs("mark2gtk.viewer", level="ERROR"),
+        ):
+            window._state_error("Could not restore view.", ValueError("invalid state"))
+        self.assertEqual(Gtk.Widget.get_opacity(window), 1.0)
+        self.assertFalse(window.presentation_pending)
+        self.assertEqual(window.presentation_source_id, 0)
+        show_error.assert_called_once_with("Could not restore view.", "invalid state")
+
+    def test_startup_timeout_reveals_an_unfinished_window(self):
+        """Bound invisible preparation if WebKit never reports readiness."""
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        screen = Mock()
+        screen.is_composited.return_value = True
+        with (
+            patch.object(window, "get_screen", return_value=screen),
+            patch("mark2gtk.viewer.GLib.timeout_add_seconds", return_value=42) as timeout,
+            patch("mark2gtk.viewer.GLib.source_remove"),
+        ):
+            window._prepare_initial_presentation()
+            callback = timeout.call_args.args[1]
+            with self.assertLogs("mark2gtk.viewer", level="WARNING"):
+                self.assertFalse(callback())
+        self.assertFalse(window.document_ready)
+        self.assertFalse(window.presentation_pending)
+        self.assertEqual(Gtk.Widget.get_opacity(window), 1.0)
+        self.assertEqual(window.presentation_source_id, 0)
+
+    def test_document_cache_restores_and_flushes_on_switch_and_close(self):
+        """Restore real scrolling and isolate view state between documents."""
+        first = self.settings_file.parent.parent / "first.md"
+        second = first.with_name("second.md")
+        first.write_text(
+            "# Heading\n\n<script>window.documentScriptRan = true;</script>\n\n"
+            + "\n\nParagraph\n" * 250
+            + "\n\n## Middle\n\n"
+            + "\n\nParagraph\n" * 250,
+            encoding="utf-8",
+        )
+        second.write_text("# Short document", encoding="utf-8")
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        window.state_cache.save(first, DocumentViewState(False, 1.2, 0.35))
+        window.show_all()
+        window.restore_view_settings()
+        window.open_path(first)
+        self.wait_for(lambda: window.document_ready)
+        self.assertFalse(window.side_pane.get_visible())
+        self.assertFalse(window.side_pane_button.get_active())
+        self.assertAlmostEqual(window.webview.get_zoom_level(), 1.2)
+        self.assertAlmostEqual(
+            self.run_script(window, "window.mark2viewPosition()").to_double(),
+            0.35, delta=0.002,
+        )
+        self.assertFalse(window.webview.get_settings().get_enable_javascript())
+        with self.assertRaises(GLib.Error):
+            self.run_script(window, "typeof window.documentScriptRan", None)
+
+        generation = window.document_generation
+        window.on_outline_row_activated(
+            window.outline_view, Gtk.TreePath.new_from_indices([0, 0]), None
+        )
+        self.assertTrue(
+            0.45 < self.run_script(window, "window.mark2viewPosition()").to_double() < 0.6
+        )
+        self.assertEqual(window.document_generation, generation)
+
+        window.side_pane_button.set_active(True)
+        self.assertTrue(window.side_pane_item.get_active())
+        window.webview.set_zoom_level(1.5)
+        self.run_script(
+            window,
+            "window.scrollTo(0, 0.6 * "
+            "(document.scrollingElement.scrollHeight - innerHeight))",
+        )
+        window.open_path(second)
+        self.wait_for(lambda: window.path == second and window.document_ready)
+        state = window.state_cache.load(first)
+        self.assertTrue(state.side_pane)
+        self.assertAlmostEqual(state.zoom, 1.5)
+        self.assertAlmostEqual(state.reading_position, 0.6, delta=0.002)
+        self.assertEqual(
+            replace(window.document_state, window=WindowState()), DocumentViewState()
+        )
+
+        window.side_pane_item.set_active(False)
+        self.assertFalse(window.side_pane_button.get_active())
+        window.webview.set_zoom_level(0.8)
+        window.close()
+        self.wait_for(lambda: window.destroyed)
+        self.assertEqual(
+            replace(window.state_cache.load(second), window=WindowState()),
+            DocumentViewState(False, 0.8, 0.0),
+        )
+        self.assertFalse(self.settings_file.exists())
+
+        restored = Viewer(self.app)
+        self.addCleanup(restored.destroy)
+        restored.show_all()
+        restored.restore_view_settings()
+        restored.open_path(first)
+        self.wait_for(lambda: restored.document_ready)
+        self.assertAlmostEqual(
+            self.run_script(restored, "window.mark2viewPosition()").to_double(),
+            0.6, delta=0.002,
+        )
+        self.assertAlmostEqual(restored.webview.get_zoom_level(), 1.5)
+
+    def test_scrolling_is_debounced_and_reload_preserves_position(self):
+        """Persist actual scrolling without a close and retain it on reload."""
+        document = self.settings_file.parent.parent / "long.md"
+        document.write_text("# Heading\n\n" + "\n\nParagraph\n" * 500, encoding="utf-8")
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        window.show_all()
+        window.restore_view_settings()
+        window.open_path(document)
+        self.wait_for(lambda: window.document_ready)
+        self.run_script(
+            window,
+            "window.scrollTo(0, 0.55 * "
+            "(document.scrollingElement.scrollHeight - innerHeight))",
+        )
+        self.wait_for(
+            lambda: self.cache_file.exists()
+            and abs(window.state_cache.load(document).reading_position - 0.55) < 0.002
+        )
+        generation = window.document_generation
+        self.assertFalse(window._reload_modified_file())
+        self.wait_for(
+            lambda: window.document_generation > generation and window.document_ready
+        )
+        self.assertAlmostEqual(
+            self.run_script(window, "window.mark2viewPosition()").to_double(),
+            0.55, delta=0.002,
+        )
+
+    def test_outline_expansion_selection_and_scroll_survive_reopening(self):
+        """Restore nested expansion, selection, pane width, and outline scroll."""
+        document = self.settings_file.parent.parent / "outline.md"
+        document.write_text(
+            "# Root\n\n## Branch\n\n"
+            + "\n\n".join(f"### Leaf {index}" for index in range(100)),
+            encoding="utf-8",
+        )
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        window.show_all()
+        window.restore_view_settings()
+        window.open_path(document)
+        self.wait_for(lambda: window.document_ready)
+        window.content.set_position(320)
+        window.outline_view.expand_row(Gtk.TreePath.new_from_string("0"), False)
+        window.outline_view.expand_row(Gtk.TreePath.new_from_string("0:0"), False)
+        window.outline_view.get_selection().select_path(
+            Gtk.TreePath.new_from_string("0:0:60")
+        )
+        adjustment = window.outline_scroll.get_vadjustment()
+        self.wait_for(lambda: adjustment.get_upper() > adjustment.get_page_size())
+        adjustment.set_value(
+            0.6 * (adjustment.get_upper() - adjustment.get_page_size())
+        )
+        window.close()
+        self.wait_for(lambda: window.destroyed)
+        saved = window.state_cache.load(document)
+        self.assertEqual(len(saved.outline.expanded), 2)
+        self.assertIsNotNone(saved.outline.selected)
+        self.assertAlmostEqual(saved.outline.scroll, 0.6, delta=0.01)
+        self.assertEqual(saved.pane_width, 320)
+
+        restored = Viewer(self.app)
+        self.addCleanup(restored.destroy)
+        restored.show_all()
+        restored.restore_view_settings()
+        restored.open_path(document)
+        self.wait_for(lambda: restored.document_ready)
+        self.assertTrue(restored.outline_view.row_expanded(Gtk.TreePath.new_from_string("0")))
+        self.assertTrue(
+            restored.outline_view.row_expanded(Gtk.TreePath.new_from_string("0:0"))
+        )
+        model, tree_iter = restored.outline_view.get_selection().get_selected()
+        self.assertEqual(model.get_value(tree_iter, 2), saved.outline.selected)
+        self.assertEqual(restored.content.get_position(), 320)
+        restored._capture_outline_state()
+        self.assertAlmostEqual(restored.document_state.outline.scroll, 0.6, delta=0.01)
+
+    def test_outline_keys_survive_insertions_and_ignore_removed_headings(self):
+        """Restore by heading ancestry rather than shifting row paths or IDs."""
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        window.path = Path("/tmp/outline.md")
+        html = '<h1 id="a">Root</h1><h2 id="b">Branch</h2><h3 id="c">Leaf</h3>'
+        window._populate_outline(html)
+        window.outline_view.expand_row(Gtk.TreePath.new_from_string("0"), False)
+        window.outline_view.expand_row(Gtk.TreePath.new_from_string("0:0"), False)
+        window.outline_view.get_selection().select_path(
+            Gtk.TreePath.new_from_string("0:0:0")
+        )
+        saved = replace(window.document_state.outline)
+        window._populate_outline('<h1 id="new">Preface</h1>' + html)
+        self.assertTrue(window.outline_view.row_expanded(Gtk.TreePath.new_from_string("1")))
+        model, tree_iter = window.outline_view.get_selection().get_selected()
+        self.assertEqual(model.get_path(tree_iter).to_string(), "1:0:0")
+        self.assertEqual(model.get_value(tree_iter, 2), saved.selected)
+        window._populate_outline('<h1 id="a">Root</h1>')
+        self.assertIsNone(window.outline_view.get_selection().get_selected()[1])
+        window._capture_outline_state()
+        self.assertIsNone(window.document_state.outline.selected)
+        self.assertEqual(window.document_state.outline.expanded, [])
+        window.path = None
+
+    def test_window_geometry_and_modes_are_per_document(self):
+        """Keep normal geometry beneath maximized/fullscreen and restore it."""
+        first = self.settings_file.parent.parent / "window.md"
+        second = first.with_name("other-window.md")
+        first.write_text("# First", encoding="utf-8")
+        second.write_text("# Second", encoding="utf-8")
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        window.show_all()
+        window.restore_view_settings()
+        window.open_path(first)
+        self.wait_for(lambda: window.document_ready)
+        window.resize(800, 600)
+        window.move(80, 100)
+        self.wait_for(lambda: window.get_size() == (800, 600))
+        self.wait_for(lambda: window.get_position() == (80, 100))
+        window.maximize()
+        self.wait_for(lambda: bool(window.get_window().get_state() & Gdk.WindowState.MAXIMIZED))
+        window.fullscreen()
+        self.wait_for(lambda: bool(window.get_window().get_state() & Gdk.WindowState.FULLSCREEN))
+        window.close()
+        self.wait_for(lambda: window.destroyed)
+        saved = window.state_cache.load(first).window
+        self.assertEqual((saved.width, saved.height, saved.x, saved.y), (800, 600, 80, 100))
+        self.assertTrue(saved.maximized)
+        self.assertTrue(saved.fullscreen)
+
+        restored = Viewer(self.app)
+        self.addCleanup(restored.destroy)
+        restored.show_all()
+        restored.restore_view_settings()
+        restored.open_path(first)
+        self.wait_for(lambda: restored.document_ready)
+        self.assertTrue(restored.get_window().get_state() & Gdk.WindowState.FULLSCREEN)
+        self.assertTrue(restored.get_window().get_state() & Gdk.WindowState.MAXIMIZED)
+        self.assertTrue(restored.fullscreen_item.get_active())
+        restored.unfullscreen()
+        restored.unmaximize()
+        self.wait_for(lambda: restored.get_size() == (800, 600))
+        self.wait_for(lambda: restored.get_position() == (80, 100))
+        restored.open_path(second)
+        self.wait_for(lambda: restored.path == second and restored.document_ready)
+        self.assertEqual(restored.get_size(), (900, 700))
+        self.assertFalse(restored.get_window().get_state() & Gdk.WindowState.FULLSCREEN)
+        self.assertFalse(restored.get_window().get_state() & Gdk.WindowState.MAXIMIZED)
+
+    def test_saved_offscreen_geometry_is_constrained_to_current_monitor(self):
+        """Recover a reachable window when an old monitor is unavailable."""
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        window.show_all()
+        window.document_state.window = WindowState(10000, 10000, -100000, -100000)
+        configured = window.window_configure_time
+        window._apply_normal_geometry()
+        monitor = window.get_display().get_monitor_at_point(-100000, -100000)
+        area = monitor.get_workarea()
+        self.wait_for(lambda: window.window_configure_time > configured)
+        self.assertLessEqual(window.get_size().width, area.width)
+        self.wait_for(
+            lambda: window.get_position().root_x >= area.x
+            and window.get_position().root_y >= area.y
+        )
+        self.assertLessEqual(window.get_size().height, area.height)
 
     def test_view_menu_and_shortcuts(self):
         """Show the requested entries and keep shortcuts available when hidden."""
@@ -242,7 +665,7 @@ class ViewMenuTests(unittest.TestCase):
              "Zoom in", "Zoom out", "Original size"],
         )
         self.assertTrue(items[1].get_sensitive())
-        self.assertFalse(items[2].get_sensitive())
+        self.assertTrue(items[2].get_sensitive())
         self.assertIsInstance(items[8], Gtk.ImageMenuItem)
         image = items[8].get_image()
         self.assertIsInstance(image, Gtk.Image)
@@ -275,26 +698,27 @@ class ViewMenuTests(unittest.TestCase):
 
         self.assertEqual(window.toolbar.get_icon_size(), Gtk.IconSize.MENU)
         items = [window.toolbar.get_nth_item(i) for i in range(window.toolbar.get_n_items())]
-        self.assertEqual(len(items), 4)
-        self.assertTrue(items[0].get_expand())
-        self.assertFalse(items[0].get_draw())
+        self.assertEqual(len(items), 5)
+        self.assertEqual(items[0].get_label(), "Side Pane")
+        self.assertTrue(items[1].get_expand())
+        self.assertFalse(items[1].get_draw())
         self.assertEqual(
-            [item.get_label() for item in items[1:]],
+            [item.get_label() for item in items[2:]],
             ["Zoom out", "Zoom in", "Original size"],
         )
         menu = window.menu_bar.get_children()[1].get_submenu()
         menu_items = menu.get_children()
-        for button, menu_item in zip(items[1:], (menu_items[7], menu_items[6], menu_items[8])):
+        for button, menu_item in zip(items[2:], (menu_items[7], menu_items[6], menu_items[8])):
             self.assertEqual(
                 button.get_icon_widget().get_icon_name()[0],
                 menu_item.get_image().get_icon_name()[0],
             )
-        items[1].emit("clicked")
-        self.assertAlmostEqual(window.webview.get_zoom_level(), 1 / 1.2)
         items[2].emit("clicked")
+        self.assertAlmostEqual(window.webview.get_zoom_level(), 1 / 1.2)
+        items[3].emit("clicked")
         self.assertAlmostEqual(window.webview.get_zoom_level(), 1.0)
         window.webview.set_zoom_level(2.0)
-        items[3].emit("clicked")
+        items[4].emit("clicked")
         self.assertAlmostEqual(window.webview.get_zoom_level(), 1.0)
 
         toolbar_item = menu.get_children()[1]

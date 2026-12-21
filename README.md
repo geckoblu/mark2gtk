@@ -36,18 +36,48 @@ cd mark2gtk
 
 Omit the filename to open a document using File > Open. Menu icons prefer XApp
 symbolic icons, then standard symbolic icons, then regular theme icons. External
-links open using the system's configured default application. JavaScript is
-disabled in the embedded viewer.
+links open using the system's configured default application. Document JavaScript
+is disabled; the viewer uses its own isolated script to read and restore scrolling.
 
-The View menu controls the menubar, toolbar, fullscreen mode, and document zoom.
-The toolbar provides zoom out, zoom in, and original size controls.
+The View menu controls the menubar, toolbar, side pane, fullscreen mode, and document zoom.
+The left side pane shows the document heading hierarchy. Activate a heading to
+jump to it in the document. The toolbar provides a side-pane toggle at the far
+left, plus zoom out, zoom in, and original size controls.
 Use Ctrl+Shift+M to restore a hidden menubar, Ctrl+Shift+T to toggle the
 toolbar, F11 for fullscreen, Ctrl++ or Ctrl+- to zoom, and Ctrl+0 for Original
-size (100% zoom). Side Pane is shown as unavailable until that component is
-implemented.
+size (100% zoom). F9 toggles the Side Pane.
 
 Menubar and toolbar visibility is saved in `mark2view/settings.json` under
 `XDG_CONFIG_HOME` (normally `~/.config`) and restored on the next launch.
+Document view state is cached per resolved document path in
+`mark2view/view-state.json` under `XDG_CACHE_HOME` (normally `~/.cache`):
+
+- Side-pane visibility and width, expanded headings, selected heading, and outline
+  scroll position.
+- Document zoom and reading position.
+- Normal window position and size, maximized state, and fullscreen state.
+
+When reopening or switching documents, the viewer restores the window and outline
+before restoring document scrolling. Normal geometry is kept separately so leaving
+fullscreen or maximized mode returns to the saved normal window.
+At startup, saved geometry and window modes are requested before showing the
+window. On composited desktops the window remains transparent until document
+scrolling has also been restored, avoiding visible intermediate states. An error
+or a startup timeout reveals the window rather than leaving it invisible.
+Heading identities use titles and ancestry rather than row numbers; unrelated
+heading insertions do not shift selection, and removed or renamed headings are
+ignored. Entries written by older versions remain readable.
+Window placement is best effort: the window manager may override position or
+size (especially under Wayland). Saved geometry is constrained to the available
+monitor work area when the display layout changes.
+Reading position is stored as a fraction of the scrollable height and restored
+after loading, so it is approximate if the document content changes.
+Updates are debounced while viewing and flushed when switching documents or
+closing the window. Each save retains the 1,000 most recently used documents;
+unavailable files are not removed just because a removable drive is disconnected.
+New documents, moved or renamed files, and documents whose cached state has been
+removed start with a visible side pane, 100% zoom, and the top of the document.
+Deleting the cache never changes Markdown files or application preferences.
 
 If using a mark2 checkout instead, set `PYTHONPATH` to its `src` directory:
 
