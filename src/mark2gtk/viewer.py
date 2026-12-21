@@ -9,12 +9,22 @@ from urllib.parse import urldefrag
 import gi
 
 gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
 gi.require_version("WebKit2", "4.1")
-from gi.repository import Gio, GLib, Gtk, WebKit2  # pylint: disable=wrong-import-position
+from gi.repository import Gdk, Gio, GLib, Gtk, WebKit2  # pylint: disable=wrong-import-position
 
 from mark2gtk.render import render_file  # pylint: disable=wrong-import-position
+from mark2gtk.settings import Settings, ViewSetting, settings_path  # pylint: disable=wrong-import-position
 
 LOG = logging.getLogger(__name__)
+
+ZOOM_IN_ICONS = ("xsi-zoom-in-symbolic", "zoom-in-symbolic", "zoom-in")
+ZOOM_OUT_ICONS = ("xsi-zoom-out-symbolic", "zoom-out-symbolic", "zoom-out")
+ZOOM_ORIGINAL_ICONS = (
+    "xsi-zoom-original-symbolic",
+    "zoom-original-symbolic",
+    "zoom-original",
+)
 
 
 def application_icon(window: Gtk.Window) -> bool:
@@ -56,7 +66,7 @@ def menu_icon(screen, *names: str) -> Gtk.Image:
     return image
 
 
-class Viewer(Gtk.ApplicationWindow):
+class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attributes
     """Display Markdown documents rendered by mark2."""
 
     def __init__(self, application: Gtk.Application):
@@ -66,11 +76,22 @@ class Viewer(Gtk.ApplicationWindow):
         self.path = None
         self.file_monitor = None
         self.reload_source_id = 0
+        self.settings = Settings(settings_path())
+        self.settings_error = None
+        try:
+            self.view_settings = self.settings.load_view()
+        except (OSError, ValueError) as error:
+            LOG.exception("Could not load view settings")
+            self.view_settings = {"menubar": True, "toolbar": True}
+            self.settings_error = str(error)
 
         layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.add(layout)
 
-        menu_bar = Gtk.MenuBar()
+        self.menu_bar = Gtk.MenuBar()
+        self.toolbar = Gtk.Toolbar()
+        self.toolbar.set_style(Gtk.ToolbarStyle.ICONS)
+        self.toolbar.set_icon_size(Gtk.IconSize.MENU)
         file_item = Gtk.MenuItem(label="File")
         file_menu = Gtk.Menu()
 
@@ -102,13 +123,158 @@ class Viewer(Gtk.ApplicationWindow):
         file_menu.append(quit_item)
 
         file_item.set_submenu(file_menu)
-        menu_bar.append(file_item)
-        layout.pack_start(menu_bar, False, False, 0)
+        self.menu_bar.append(file_item)
+        self.add_view_menu()
+        layout.pack_start(self.menu_bar, False, False, 0)
+
+        self.add_zoom_toolbar()
+        layout.pack_start(self.toolbar, False, False, 0)
 
         self.webview = WebKit2.WebView()
         self.webview.get_settings().set_enable_javascript(False)
         self.webview.connect("decide-policy", self.on_decide_policy)
         layout.pack_start(self.webview, True, True, 0)
+
+    def add_view_menu(self) -> None:
+        """Create view controls and window-wide keyboard shortcuts."""
+        view_item = Gtk.MenuItem(label="View")
+        view_menu = Gtk.Menu()
+        view_item.set_submenu(view_menu)
+        self.menu_bar.append(view_item)
+
+        shortcuts = Gtk.AccelGroup()
+        self.add_accel_group(shortcuts)
+
+        def add_shortcut(item: Gtk.MenuItem, shortcut: str, display: bool = True) -> None:
+            key, modifiers = Gtk.accelerator_parse(shortcut)
+
+            def activate(_group, _window, _key, _modifiers) -> bool:
+                item.activate()
+                return True
+
+            shortcuts.connect(key, modifiers, Gtk.AccelFlags.VISIBLE, activate)
+            if display:
+                item.get_child().set_accel(key, modifiers)
+
+        menubar_item = Gtk.CheckMenuItem(label="Menubar")
+        menubar_item.set_active(self.view_settings["menubar"])
+        menubar_item.connect("toggled", self.on_visibility_toggled, "menubar")
+        view_menu.append(menubar_item)
+        add_shortcut(menubar_item, "<Primary><Shift>m")
+
+        toolbar_item = Gtk.CheckMenuItem(label="Toolbar")
+        toolbar_item.set_active(self.view_settings["toolbar"])
+        toolbar_item.connect("toggled", self.on_visibility_toggled, "toolbar")
+        view_menu.append(toolbar_item)
+        add_shortcut(toolbar_item, "<Primary><Shift>t")
+
+        side_pane_item = Gtk.CheckMenuItem(label="Side Pane")
+        side_pane_item.set_sensitive(False)
+        view_menu.append(side_pane_item)
+
+        view_menu.append(Gtk.SeparatorMenuItem())
+        self.fullscreen_item = Gtk.CheckMenuItem(label="Fullscreen")
+        self.fullscreen_handler_id = self.fullscreen_item.connect(
+            "toggled", self.on_fullscreen_toggled
+        )
+        self.connect("window-state-event", self.on_window_state)
+        view_menu.append(self.fullscreen_item)
+        add_shortcut(self.fullscreen_item, "F11")
+
+        view_menu.append(Gtk.SeparatorMenuItem())
+        for label, icons, factor, shortcut in (
+            (
+                "Zoom in",
+                ZOOM_IN_ICONS,
+                1.2,
+                "<Primary>plus",
+            ),
+            (
+                "Zoom out",
+                ZOOM_OUT_ICONS,
+                1 / 1.2,
+                "<Primary>minus",
+            ),
+        ):
+            item = Gtk.ImageMenuItem(label=label)
+            item.set_image(menu_icon(self.get_screen(), *icons))
+            item.set_always_show_image(True)
+            item.connect("activate", self.on_zoom, factor)
+            view_menu.append(item)
+            add_shortcut(item, shortcut)
+            if factor > 1:
+                add_shortcut(item, "<Primary>equal", display=False)
+
+        original_size = Gtk.ImageMenuItem(label="Original size")
+        original_size.set_image(menu_icon(self.get_screen(), *ZOOM_ORIGINAL_ICONS))
+        original_size.set_always_show_image(True)
+        original_size.connect("activate", self.on_original_size)
+        view_menu.append(original_size)
+        add_shortcut(original_size, "<Primary>0")
+
+    def add_zoom_toolbar(self) -> None:
+        """Add right-aligned zoom controls to the toolbar."""
+        spacer = Gtk.SeparatorToolItem()
+        spacer.set_draw(False)
+        spacer.set_expand(True)
+        self.toolbar.insert(spacer, -1)
+
+        for label, icons, factor in (
+            ("Zoom out", ZOOM_OUT_ICONS, 1 / 1.2),
+            ("Zoom in", ZOOM_IN_ICONS, 1.2),
+            ("Original size", ZOOM_ORIGINAL_ICONS, None),
+        ):
+            button = Gtk.ToolButton.new(menu_icon(self.get_screen(), *icons), label)
+            button.set_tooltip_text(label)
+            if factor is None:
+                button.connect("clicked", self.on_original_size)
+            else:
+                button.connect("clicked", self.on_zoom, factor)
+            self.toolbar.insert(button, -1)
+
+    def restore_view_settings(self) -> None:
+        """Apply saved visibility after showing the window."""
+        self.menu_bar.set_visible(self.view_settings["menubar"])
+        self.toolbar.set_visible(self.view_settings["toolbar"])
+        if self.settings_error is not None:
+            self.show_error("Could not load view settings.", self.settings_error)
+
+    def on_visibility_toggled(self, item: Gtk.CheckMenuItem, name: ViewSetting) -> None:
+        """Update and persist the visibility of the selected bar."""
+        visible = item.get_active()
+        self.view_settings[name] = visible
+        widget = self.menu_bar if name == "menubar" else self.toolbar
+        widget.set_visible(visible)
+        try:
+            self.settings.save_view(name, visible)
+        except (OSError, ValueError) as error:
+            LOG.exception("Could not save view settings")
+            self.show_error("Could not save view settings.", str(error))
+
+    def on_fullscreen_toggled(self, item: Gtk.CheckMenuItem) -> None:
+        """Enter or leave fullscreen."""
+        if item.get_active():
+            self.fullscreen()
+        else:
+            self.unfullscreen()
+
+    def on_window_state(self, _window, event) -> bool:
+        """Reflect window-manager fullscreen changes in the menu."""
+        if event.changed_mask & Gdk.WindowState.FULLSCREEN:
+            active = bool(event.new_window_state & Gdk.WindowState.FULLSCREEN)
+            self.fullscreen_item.handler_block(self.fullscreen_handler_id)
+            self.fullscreen_item.set_active(active)
+            self.fullscreen_item.handler_unblock(self.fullscreen_handler_id)
+        return False
+
+    def on_zoom(self, _item: Gtk.Widget, factor: float) -> None:
+        """Adjust the document zoom within usable bounds."""
+        zoom = self.webview.get_zoom_level() * factor
+        self.webview.set_zoom_level(max(0.25, min(5.0, zoom)))
+
+    def on_original_size(self, _item: Gtk.Widget) -> None:
+        """Restore the document's default zoom."""
+        self.webview.set_zoom_level(1.0)
 
     def show_error(self, message: str, detail: str) -> None:
         """Display an error message and its details."""
@@ -251,6 +417,7 @@ def main() -> int:
     def activate(application: Gtk.Application) -> None:
         window = Viewer(application)
         window.show_all()
+        window.restore_view_settings()
         if args.file is not None:
             window.open_path(args.file)
 

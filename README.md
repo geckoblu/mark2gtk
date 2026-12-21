@@ -39,6 +39,16 @@ symbolic icons, then standard symbolic icons, then regular theme icons. External
 links open using the system's configured default application. JavaScript is
 disabled in the embedded viewer.
 
+The View menu controls the menubar, toolbar, fullscreen mode, and document zoom.
+The toolbar provides zoom out, zoom in, and original size controls.
+Use Ctrl+Shift+M to restore a hidden menubar, Ctrl+Shift+T to toggle the
+toolbar, F11 for fullscreen, Ctrl++ or Ctrl+- to zoom, and Ctrl+0 for Original
+size (100% zoom). Side Pane is shown as unavailable until that component is
+implemented.
+
+Menubar and toolbar visibility is saved in `mark2view/settings.json` under
+`XDG_CONFIG_HOME` (normally `~/.config`) and restored on the next launch.
+
 If using a mark2 checkout instead, set `PYTHONPATH` to its `src` directory:
 
 ```sh
