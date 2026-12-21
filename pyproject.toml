@@ -16,5 +16,9 @@ mark2viewer = "mark2gtk.viewer:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.data-files]
+"share/applications" = ["assets/mark2viewer.desktop"]
+"share/icons/hicolor/scalable/apps" = ["assets/mark2viewer.svg"]
+
 [tool.pylint.main]
 init-hook = "import sys; sys.path.insert(0, 'src')"

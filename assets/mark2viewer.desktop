@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=mark2viewer
+Comment=View Markdown documents
+Exec=mark2viewer %f
+Icon=mark2viewer
+Terminal=false
+Type=Application
+Categories=Utility;Viewer;
+MimeType=text/markdown;text/x-markdown;

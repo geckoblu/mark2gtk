@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import sys
 from pathlib import Path
 from urllib.parse import urldefrag
 
@@ -14,6 +15,26 @@ from gi.repository import Gio, GLib, Gtk, WebKit2  # pylint: disable=wrong-impor
 from mark2gtk.render import render_file  # pylint: disable=wrong-import-position
 
 LOG = logging.getLogger(__name__)
+
+
+def application_icon(window: Gtk.Window) -> bool:
+    """Set the mark2viewer application icon when the SVG is available."""
+    icon_paths = (
+        Path(__file__).resolve().parents[2] / "assets" / "mark2viewer.svg",
+        Path(sys.prefix)
+        / "share"
+        / "icons"
+        / "hicolor"
+        / "scalable"
+        / "apps"
+        / "mark2viewer.svg",
+    )
+    for icon_path in icon_paths:
+        if icon_path.is_file():
+            window.set_icon_from_file(str(icon_path))
+            return True
+    LOG.warning("Application icon not found")
+    return False
 
 
 def menu_icon(screen, *names: str) -> Gtk.Image:
@@ -40,6 +61,7 @@ class Viewer(Gtk.ApplicationWindow):
 
     def __init__(self, application: Gtk.Application):
         super().__init__(application=application, title="mark2view")
+        application_icon(self)
         self.set_default_size(900, 700)
         self.path = None
         self.file_monitor = None

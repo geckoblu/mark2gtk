@@ -4,7 +4,21 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from mark2gtk.viewer import Gtk, Viewer, WebKit2, main, menu_icon
+from mark2gtk.viewer import Gtk, Viewer, WebKit2, application_icon, main, menu_icon
+
+
+class ApplicationIconTests(unittest.TestCase):
+    """Test application icon loading."""
+
+    def test_loads_mark2viewer_icon(self):
+        """Load the SVG icon when it is available."""
+        window = Mock()
+
+        result = application_icon(window)
+
+        self.assertTrue(result)
+        icon_path = window.set_icon_from_file.call_args.args[0]
+        self.assertTrue(icon_path.endswith("assets/mark2viewer.svg"))
 
 
 class MenuIconTests(unittest.TestCase):

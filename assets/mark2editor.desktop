@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=mark2editor
+Comment=Edit Markdown documents
+Exec=mark2editor %f
+Icon=mark2editor
+Terminal=false
+Type=Application
+Categories=Utility;editor;
+MimeType=text/markdown;text/x-markdown;
