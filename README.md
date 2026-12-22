@@ -8,11 +8,16 @@ when it changes on disk, relative images, and opening links with the system's
 default application. `mark2edit` is planned for a later phase and is not
 included yet.
 
+File reading and Markdown rendering run in a background worker so the GTK
+interface remains responsive. If another document is opened or the file changes
+again, outdated render results are discarded.
+
 ## Requirements
 
 - Linux with GTK 3 and WebKitGTK 4.1
 - Python 3.10 or later, PyGObject, `markdown-it-py`, and `mdit-py-plugins`
-- mark2 installed for the system Python, or a checkout available on `PYTHONPATH`
+- mark2 0.2.0 or later installed for the system Python, or a compatible
+  checkout available on `PYTHONPATH`
 
 On Linux Mint, install the system packages:
 
@@ -58,7 +63,9 @@ Document view state is cached per resolved document path in
 - Normal window position and size, maximized state, and fullscreen state.
 
 When reopening or switching documents, the viewer restores the window and outline
-before restoring document scrolling. Normal geometry is kept separately so leaving
+before restoring document scrolling. A loading placeholder covers the document
+until its reading position has been restored; on an error or timeout the document
+is shown anyway. Normal geometry is kept separately so leaving
 fullscreen or maximized mode returns to the saved normal window.
 At startup, saved geometry and window modes are requested before showing the
 window. On composited desktops the window remains transparent until document
@@ -85,6 +92,10 @@ If using a mark2 checkout instead, set `PYTHONPATH` to its `src` directory:
 export PYTHONPATH="$(realpath ../mark2/src)${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
+For development, use a sibling `../mark2` checkout so changes to mark2 are
+available to the viewer and its tests immediately. The local VS Code launch
+configuration uses this checkout with `/usr/bin/python3`.
+
 To install the `mark2view` and `mark2viewer` commands in a virtual environment
 that can access the system's GTK and Python packages:
 
@@ -100,10 +111,10 @@ using a mark2 checkout, its source directory must still be on `PYTHONPATH`.
 
 ## Tests
 
-With mark2 installed for system Python:
+With the sibling mark2 checkout:
 
 ```sh
-PYTHONPATH=src /usr/bin/python3 -m unittest discover -s tests
+PYTHONPATH=src:../mark2/src /usr/bin/python3 -m unittest discover -s tests
 ```
 
 To lint the source and tests from the project root:

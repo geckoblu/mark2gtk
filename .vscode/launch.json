@@ -18,18 +18,6 @@
                 "PYTHONPATH": "${workspaceFolder}/../mark2/src"
             },
             "console": "integratedTerminal"
-        },
-        {
-            "name": "mark2viewer: README.md (system)",
-            "type": "debugpy",
-            "request": "launch",
-            "program": "${workspaceFolder}/src/mark2viewer",
-            "python": "/usr/bin/python3",
-            "cwd": "${workspaceFolder}",
-            "args": [
-                "${workspaceFolder}/README.md"
-            ],
-            "console": "integratedTerminal"
         }
     ]
 }

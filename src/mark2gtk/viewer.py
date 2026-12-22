@@ -17,7 +17,8 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("WebKit2", "4.1")
 from gi.repository import Gdk, Gio, GLib, Gtk, WebKit2  # pylint: disable=wrong-import-position
 
-from mark2gtk.render import OutlineParser, render_file  # pylint: disable=wrong-import-position
+from mark2.api import HTMLDocument  # pylint: disable=wrong-import-position
+from mark2gtk.render import RenderWorker  # pylint: disable=wrong-import-position
 from mark2gtk.settings import Settings, ViewSetting, settings_path  # pylint: disable=wrong-import-position
 from mark2gtk.view_state import (  # pylint: disable=wrong-import-position
     DocumentViewState, ViewStateCache, bounded_number, cache_path,
@@ -54,10 +55,8 @@ READING_POSITION_SCRIPT = """
     const report = () => window.webkit.messageHandlers.readingPosition.postMessage(
         JSON.stringify({generation, position: window.mark2viewPosition()})
     );
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-        window.scrollTo(0, POSITION * maximum());
-        report();
-    }));
+    window.scrollTo(0, POSITION * maximum());
+    requestAnimationFrame(() => requestAnimationFrame(report));
 })();
 """
 
@@ -109,15 +108,16 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         application_icon(self)
         self.set_default_size(900, 700)
         self.path = None
-        self.file_monitor = None
+        self.file_monitor = self.pending_file_monitor = None
+        self.pending_file_changed = False
         self.reload_source_id = 0
         self.state_source_id = 0
         self.position_source_id = 0
         self.document_generation = 0
-        self.open_request = 0
-        self.displayed_request = 0
-        self.document_ready = False
-        self.destroyed = False
+        self.open_request = self.displayed_request = self.render_request = 0
+        self.reload_after_open = self.document_loaded = False
+        self.render_worker = RenderWorker()
+        self.document_ready = self.destroyed = False
         self.closing = False
         self.close_pending = False
         self.state_error_reported = False
@@ -130,9 +130,9 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self.window_restore_phase = None
         self.window_restore_deadline = 0
         self.window_configure_time = 0
-        self.document_loaded = False
         self.presentation_pending = False
-        self.presentation_source_id = 0
+        self.presentation_source_id = self.document_presentation_source_id = 0
+        self.startup_pending = False
         self.settings = Settings(settings_path())
         self.settings_error = None
         try:
@@ -208,6 +208,8 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self.webview.connect("decide-policy", self.on_decide_policy)
         self.webview.connect("load-changed", self._on_load_changed)
         self.webview.connect("notify::zoom-level", self._on_zoom_changed)
+        self.document_loading = Gtk.EventBox()
+        document_view = self._create_document_container()
         self.connect("delete-event", self._on_delete)
         self.connect("destroy", self._on_destroy)
         self.connect("configure-event", self._on_window_configure)
@@ -243,9 +245,27 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
 
         self.content = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
         self.content.pack1(self.side_pane, resize=False, shrink=False)
-        self.content.pack2(self.webview, resize=True, shrink=False)
+        self.content.pack2(document_view, resize=True, shrink=False)
         self.content.connect("notify::position", self._on_pane_width_changed)
         layout.pack_start(self.content, True, True, 0)
+
+    def _create_document_container(self) -> Gtk.Overlay:
+        """Cover the WebView while its saved position is being restored."""
+        document_view = Gtk.Overlay()
+        document_view.add(self.webview)
+        style = Gtk.CssProvider()
+        style.load_from_data(
+            b"* { background-color: @theme_bg_color; background-image: none; }"
+        )
+        self.document_loading.get_style_context().add_provider(
+            style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        loading_label = Gtk.Label(label="Loading document...")
+        loading_label.show()
+        self.document_loading.add(loading_label)
+        self.document_loading.set_no_show_all(True)
+        document_view.add_overlay(self.document_loading)
+        return document_view
 
     def add_view_menu(self) -> None:
         """Create view controls and window-wide keyboard shortcuts."""
@@ -363,6 +383,14 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self._set_side_pane_visible(self.document_side_pane)
         if self.settings_error is not None:
             self.show_error("Could not load view settings.", self.settings_error)
+
+    def _present_initial_window(self) -> None:
+        """Show a file-launch window after restoring its saved geometry."""
+        if not self.startup_pending:
+            return
+        self.startup_pending = False
+        self.show_all()
+        self.restore_view_settings()
 
     def on_visibility_toggled(self, item: Gtk.CheckMenuItem, name: ViewSetting) -> None:
         """Update and persist the visibility of the selected bar."""
@@ -490,7 +518,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
 
     def _prepare_initial_presentation(self) -> None:
         """Allow mapped layout without displaying intermediate startup frames."""
-        if not self.get_screen().is_composited():
+        if self.presentation_pending or not self.get_screen().is_composited():
             return
         self.presentation_pending = True
         Gtk.Widget.set_opacity(self, 0.0)
@@ -508,6 +536,24 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         if self.presentation_pending and not self.destroyed:
             self.presentation_pending = False
             Gtk.Widget.set_opacity(self, 1.0)
+        return False
+
+    def _prepare_document_presentation(self) -> None:
+        if self.document_presentation_source_id:
+            GLib.source_remove(self.document_presentation_source_id)
+        self.document_loading.show()
+
+        def timeout() -> bool:
+            LOG.warning("Showing the document before its position was restored")
+            return self._reveal_document_presentation()
+
+        self.document_presentation_source_id = GLib.timeout_add_seconds(5, timeout)
+
+    def _reveal_document_presentation(self) -> bool:
+        if self.document_presentation_source_id:
+            GLib.source_remove(self.document_presentation_source_id)
+            self.document_presentation_source_id = 0
+        self.document_loading.hide()
         return False
 
     def _restore_window_step(self) -> bool:
@@ -603,7 +649,9 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
 
     def _state_error(self, message: str, error: Exception) -> None:
         LOG.error("%s: %s", message, error, exc_info=True)
+        self._reveal_document_presentation()
         self._reveal_initial_presentation()
+        self._present_initial_window()
         if not self.state_error_reported and not self.destroyed:
             self.state_error_reported = True
             self.show_error(message, str(error))
@@ -642,6 +690,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self.document_ready = True
         self._restore_outline_scroll()
         self.outline_scroll_pending = False
+        self._reveal_document_presentation()
         self._reveal_initial_presentation()
         if not self.position_source_id:
             self.position_source_id = GLib.timeout_add(250, self._poll_position)
@@ -732,6 +781,11 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
     def _on_destroy(self, _window) -> None:
         """Flush known state and stop document-specific timers and monitors."""
         self.destroyed = True
+        self.render_worker.close()
+        self._stop_pending_monitor()
+        if self.document_presentation_source_id:
+            GLib.source_remove(self.document_presentation_source_id)
+            self.document_presentation_source_id = 0
         if self.presentation_source_id:
             GLib.source_remove(self.presentation_source_id)
             self.presentation_source_id = 0
@@ -747,16 +801,14 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self._save_current_state()
         self._stop_watching()
 
-    def _populate_outline(self, html: str) -> None:
+    def _populate_outline(self, headings: list[tuple[int, str, str]]) -> None:
         """Replace the outline tree with the document headings."""
-        parser = OutlineParser()
-        parser.feed(html)
         self.outline_restoring = True
         self.outline_scroll_pending = True
         self.outline_store.clear()
         parents = {}
         counts = {}
-        for level, title, fragment in parser.headings:
+        for level, title, fragment in headings:
             parent = None
             lineage = []
             for candidate_level in range(level - 1, 0, -1):
@@ -867,31 +919,124 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
 
     def open_path(self, path: Path) -> None:
         """Open and monitor a Markdown document."""
-        # Rendering plugins can raise arbitrary exceptions; report them to the user.
+        if self.destroyed or self.close_pending:
+            return
+        if self.path is None and not self.get_mapped():
+            self._prepare_initial_presentation()
+            self._prepare_document_presentation()
+        self.open_request += 1
+        self._stop_pending_monitor()
         try:
             path = path.expanduser().resolve()
-            html = render_file(path)
-        except Exception as error:  # pylint: disable=broad-exception-caught
-            LOG.exception("Could not open %s", path)
-            self.show_error("Could not open the Markdown document.", str(error))
+        except (OSError, RuntimeError) as error:
+            self.render_request += 1
+            self._render_finished(
+                path, None, error, (self.render_request, self.open_request, True)
+            )
             return
+        self._monitor_pending_file(path)
+        self._request_render(path, opening=True)
 
-        self.open_request += 1
-        request = self.open_request
+    def _monitor_pending_file(self, path: Path) -> None:
+        self.pending_file_changed = False
+
+        def changed(monitor, file, other_file, event_type) -> None:
+            if monitor is self.file_monitor:
+                self.on_file_changed(monitor, file, other_file, event_type)
+            elif monitor is self.pending_file_monitor:
+                paths = {file.get_path()}
+                if other_file is not None:
+                    paths.add(other_file.get_path())
+                if str(path) in paths:
+                    self.pending_file_changed = True
+
+        try:
+            directory = Gio.File.new_for_path(str(path.parent))
+            self.pending_file_monitor = directory.monitor_directory(
+                Gio.FileMonitorFlags.WATCH_MOVES, None
+            )
+            self.pending_file_monitor.connect("changed", changed)
+        except GLib.Error as error:
+            LOG.warning("Could not monitor pending document %s: %s", path, error)
+
+    def _stop_pending_monitor(self) -> None:
+        if self.pending_file_monitor is not None:
+            self.pending_file_monitor.cancel()
+            self.pending_file_monitor = None
+        self.pending_file_changed = False
+
+    def _request_render(self, path: Path, *, opening: bool) -> None:
+        self.render_request += 1
+        request = (self.render_request, self.open_request, opening)
+
+        def finished(
+            resolved: Path, document: HTMLDocument | None, error: Exception | None
+        ) -> None:
+            GLib.idle_add(
+                self._render_finished, resolved, document, error, request,
+            )
+
+        self.render_worker.submit(path, finished)
+
+    def _render_finished(
+        self, path: Path, document: HTMLDocument | None, error: Exception | None,
+        request: tuple[int, int, bool],
+    ) -> bool:
+        render_request, open_request, opening = request
+        if (
+            self.destroyed or self.close_pending or render_request != self.render_request
+            or open_request != self.open_request
+        ):
+            return False
+        if error is not None:
+            action = "open" if opening else "reload"
+            LOG.error(
+                "Could not %s %s", action, path,
+                exc_info=(type(error), error, error.__traceback__),
+            )
+            if opening:
+                self._stop_pending_monitor()
+                self.displayed_request = self.open_request
+                if self.path is None:
+                    self._reveal_document_presentation()
+                    self._reveal_initial_presentation()
+                    self._present_initial_window()
+                if self.reload_after_open:
+                    self.reload_after_open = False
+                    self._schedule_reload()
+            self.show_error(f"Could not {action} the Markdown document.", str(error))
+            return False
+        if document is None:
+            raise RuntimeError("Render worker returned no document or error")
 
         def display() -> None:
-            if request == self.open_request and not self.destroyed and not self.close_pending:
-                self._display_document(path, html)
+            if (
+                self.destroyed or self.close_pending or render_request != self.render_request
+                or open_request != self.open_request
+            ):
+                return
+            if opening:
+                self._display_document(path, document)
+            elif self.path == path:
+                self.document_ready = False
+                self.document_loaded = False
+                self.document_generation += 1
+                self._prepare_document_presentation()
+                self.webview.load_html(document.html, path.as_uri())
+                self._populate_outline(document.headings)
 
         self._capture_position(display)
+        return False
 
-    def _display_document(self, path: Path, html: str) -> None:
+    def _display_document(self, path: Path, document: HTMLDocument) -> None:
         self._stop_watching()
         self.document_ready = False
         self.document_loaded = False
         self.document_generation += 1
         self.displayed_request = self.open_request
+        self.reload_after_open = False
         self.path = path
+        self._prepare_document_presentation()
         self.set_title(f"{path.name} - mark2view")
         try:
             self.document_state = self.state_cache.load(path)
@@ -901,17 +1046,25 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self._set_side_pane_visible(self.document_state.side_pane)
         self.webview.set_zoom_level(self.document_state.zoom)
         self._restore_window_state()
-        try:
-            directory = Gio.File.new_for_path(str(path.parent))
-            self.file_monitor = directory.monitor_directory(
-                Gio.FileMonitorFlags.WATCH_MOVES, None
-            )
-            self.file_monitor.connect("changed", self.on_file_changed)
-        except GLib.Error as error:
-            LOG.exception("Could not monitor %s", path)
-            self.show_error("Could not monitor the Markdown document.", str(error))
-        self.webview.load_html(html, path.as_uri())
-        self._populate_outline(html)
+        self._present_initial_window()
+        changed_while_opening = self.pending_file_changed
+        self.file_monitor = self.pending_file_monitor
+        self.pending_file_monitor = None
+        self.pending_file_changed = False
+        if self.file_monitor is None:
+            try:
+                directory = Gio.File.new_for_path(str(path.parent))
+                self.file_monitor = directory.monitor_directory(
+                    Gio.FileMonitorFlags.WATCH_MOVES, None
+                )
+                self.file_monitor.connect("changed", self.on_file_changed)
+            except GLib.Error as error:
+                LOG.exception("Could not monitor %s", path)
+                self.show_error("Could not monitor the Markdown document.", str(error))
+        self.webview.load_html(document.html, path.as_uri())
+        self._populate_outline(document.headings)
+        if changed_while_opening:
+            self._schedule_reload()
 
     def _stop_watching(self) -> None:
         if self.file_monitor is not None:
@@ -930,38 +1083,25 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
             changed_paths.add(other_file.get_path())
         if str(self.path) not in changed_paths:
             return
+        if self.displayed_request != self.open_request:
+            self.reload_after_open = True
+            return
+        self.render_request += 1
+        self._schedule_reload()
 
+    def _schedule_reload(self) -> None:
         if self.reload_source_id:
             GLib.source_remove(self.reload_source_id)
         self.reload_source_id = GLib.timeout_add(150, self._reload_modified_file)
 
     def _reload_modified_file(self) -> bool:
         self.reload_source_id = 0
-        if self.path is None or self.displayed_request != self.open_request:
+        if (
+            self.path is None or self.displayed_request != self.open_request
+            or self.destroyed or self.close_pending
+        ):
             return False
-        # Keep automatic reload failures visible without terminating the viewer.
-        try:
-            html = render_file(self.path)
-        except Exception as error:  # pylint: disable=broad-exception-caught
-            LOG.exception("Could not reload %s", self.path)
-            self.show_error("Could not reload the Markdown document.", str(error))
-            return False
-        path = self.path
-        request = self.open_request
-
-        def reload_document() -> None:
-            if (
-                self.path != path or self.open_request != request
-                or self.destroyed or self.close_pending
-            ):
-                return
-            self.document_ready = False
-            self.document_loaded = False
-            self.document_generation += 1
-            self.webview.load_html(html, path.as_uri())
-            self._populate_outline(html)
-
-        self._capture_position(reload_document)
+        self._request_render(self.path, opening=False)
         return False
 
     def on_open(self, _menu_item: Gtk.MenuItem) -> None:
@@ -1031,9 +1171,11 @@ def main() -> int:
     def activate(application: Gtk.Application) -> None:
         window = Viewer(application)
         if args.file is not None:
+            window.startup_pending = True
             window.open_path(args.file)
-        window.show_all()
-        window.restore_view_settings()
+        else:
+            window.show_all()
+            window.restore_view_settings()
 
     app.connect("activate", activate)
     return app.run([])

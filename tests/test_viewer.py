@@ -5,12 +5,14 @@
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from mark2.api import HTMLDocument, render_html
 from mark2gtk.viewer import (
     Gdk, Gio, GLib, Gtk, Viewer, WebKit2, application_icon, main, menu_icon,
 )
@@ -87,10 +89,25 @@ class ViewerTests(unittest.TestCase):
             activate = app.connect.call_args.args[1]
             activate(app)
         window.open_path.assert_called_once_with(Path("document.md"))
+        self.assertTrue(window.startup_pending)
+        window.show_all.assert_not_called()
+        window.restore_view_settings.assert_not_called()
+
+    def test_activation_without_a_file_shows_the_empty_viewer(self):
+        """Show the viewer immediately when no startup document is provided."""
+        app = Mock()
+        window = Mock()
+        with (
+            patch("sys.argv", ["mark2viewer"]),
+            patch("mark2gtk.viewer.Gtk.Application", return_value=app),
+            patch("mark2gtk.viewer.Viewer", return_value=window),
+        ):
+            main()
+            activate = app.connect.call_args.args[1]
+            activate(app)
         window.show_all.assert_called_once()
         window.restore_view_settings.assert_called_once()
-        calls = [call[0] for call in window.method_calls]
-        self.assertLess(calls.index("open_path"), calls.index("show_all"))
+        window.open_path.assert_not_called()
 
     def test_quit_closes_window(self):
         """Close the viewer when Quit is activated."""
@@ -134,8 +151,11 @@ class ViewerTests(unittest.TestCase):
         window = Mock()
         window.path = None
         window.file_monitor = None
+        window.pending_file_monitor = None
+        window.pending_file_changed = False
         window.reload_source_id = 0
         window.open_request = 0
+        window.render_request = 0
         window.document_generation = 0
         window.destroyed = False
         window.close_pending = False
@@ -144,26 +164,38 @@ class ViewerTests(unittest.TestCase):
         window._display_document.side_effect = lambda *args: Viewer._display_document(
             window, *args
         )
+        window._monitor_pending_file.side_effect = lambda pending_path: (
+            Viewer._monitor_pending_file(window, pending_path)
+        )
+        document = HTMLDocument("<html></html>", [(1, "Heading", "toc_id_1")])
+        window._request_render.side_effect = lambda requested_path, opening: (
+            Viewer._render_finished(
+                window, requested_path, document, None,
+                (window.render_request, window.open_request, opening),
+            )
+        )
         path = Path("/tmp/markdown document.md")
         directory = Mock()
         monitor = directory.monitor_directory.return_value
-        with (
-            patch("mark2gtk.viewer.render_file", return_value="<html></html>"),
-            patch("mark2gtk.viewer.Path.read_text", return_value="# Heading"),
-        ):
-            with patch("mark2gtk.viewer.Gio.File.new_for_path", return_value=directory) as new_file:
-                Viewer.open_path(window, path)
+        with patch("mark2gtk.viewer.Gio.File.new_for_path", return_value=directory) as new_file:
+            Viewer.open_path(window, path)
         self.assertEqual(window.path, path)
         window.webview.load_html.assert_called_once_with("<html></html>", path.as_uri())
+        window._populate_outline.assert_called_once_with([(1, "Heading", "toc_id_1")])
         new_file.assert_called_once_with(str(path.parent))
         directory.monitor_directory.assert_called_once()
-        monitor.connect.assert_called_once_with("changed", window.on_file_changed)
+        monitor.connect.assert_called_once()
+        self.assertEqual(monitor.connect.call_args.args[0], "changed")
+        self.assertTrue(callable(monitor.connect.call_args.args[1]))
 
     def test_changed_document_schedules_debounced_reload(self):
         """Schedule a reload when the monitored document changes."""
         window = Mock()
         window.path = Path("/tmp/document.md")
         window.reload_source_id = 0
+        window.render_request = 0
+        window.open_request = window.displayed_request = 0
+        window._schedule_reload.side_effect = lambda: Viewer._schedule_reload(window)
         changed_file = Mock()
         changed_file.get_path.return_value = str(window.path)
 
@@ -182,31 +214,38 @@ class ViewerTests(unittest.TestCase):
         window.reload_source_id = 12
         window.open_request = 0
         window.displayed_request = 0
+        window.render_request = 0
         window.document_generation = 0
         window.destroyed = False
         window.close_pending = False
         window._capture_position.side_effect = lambda callback: callback()
-
-        with (
-            patch("mark2gtk.viewer.render_file", return_value="<html>updated</html>"),
-            patch("mark2gtk.viewer.Path.read_text", return_value="# Updated"),
-        ):
-            result = Viewer._reload_modified_file(window)  # pylint: disable=protected-access
+        document = HTMLDocument("<html>updated</html>", [(1, "Updated", "toc_id_1")])
+        window._request_render.side_effect = lambda path, opening: Viewer._render_finished(
+            window, path, document, None, (window.render_request, window.open_request, opening),
+        )
+        result = Viewer._reload_modified_file(window)  # pylint: disable=protected-access
 
         self.assertFalse(result)
         self.assertEqual(window.reload_source_id, 0)
         window.webview.load_html.assert_called_once_with(
             "<html>updated</html>", window.path.as_uri()
         )
+        window._populate_outline.assert_called_once_with([(1, "Updated", "toc_id_1")])
 
     def test_failed_open_preserves_document(self):
         """Keep the current document when opening another fails."""
         window = Mock()
         window.path = Path("/tmp/existing.md")
-        with patch("mark2gtk.viewer.render_file", side_effect=OSError("unreadable")):
-            with self.assertLogs("mark2gtk.viewer", level="ERROR"):
-                Viewer.open_path(window, Path("/tmp/missing.md"))
+        window.open_request = window.displayed_request = window.render_request = 0
+        window.destroyed = window.close_pending = window.reload_after_open = False
+        window._request_render.side_effect = lambda path, opening: Viewer._render_finished(
+            window, path, None, OSError("unreadable"),
+            (window.render_request, window.open_request, opening),
+        )
+        with self.assertLogs("mark2gtk.viewer", level="ERROR"):
+            Viewer.open_path(window, Path("/tmp/missing.md"))
         self.assertEqual(window.path, Path("/tmp/existing.md"))
+        self.assertEqual(window.displayed_request, window.open_request)
         window.webview.load_html.assert_not_called()
         window.show_error.assert_called_once()
 
@@ -269,7 +308,7 @@ class ViewerTests(unittest.TestCase):
 
 
 @unittest.skipUnless(Gtk.init_check()[0], "GTK display is not available")
-class ViewMenuTests(unittest.TestCase):
+class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-methods
     """Test view-menu construction and window-wide shortcuts."""
 
     @classmethod
@@ -321,12 +360,111 @@ class ViewMenuTests(unittest.TestCase):
             raise values[0]
         return values[0]
 
+    def test_worker_keeps_gtk_responsive_and_discards_old_result(self):
+        """A blocked render must not block GTK or replace a newer document."""
+        first = self.settings_file.parent.parent / "slow.md"
+        second = first.with_name("new.md")
+        started = threading.Event()
+        release = threading.Event()
+        processed = []
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        self.addCleanup(release.set)
+
+        def render(path):
+            if path == first:
+                started.set()
+                if not release.wait(10):
+                    raise TimeoutError("Test render was not released")
+                raise ValueError("Obsolete render failure")
+            return render_html("# New document")
+
+        with (
+            patch("mark2gtk.render.render_file", side_effect=render),
+            patch.object(window, "show_error") as show_error,
+            patch.object(window, "_display_document", wraps=window._display_document) as display,
+        ):
+            window.show_all()
+            window.restore_view_settings()
+            window.open_path(first)
+            self.wait_for(started.is_set)
+            GLib.idle_add(lambda: processed.append(True) and False)
+            self.wait_for(lambda: bool(processed))
+            window.open_path(second)
+            release.set()
+            self.wait_for(lambda: window.path == second and window.document_ready)
+            show_error.assert_not_called()
+            self.assertEqual(display.call_count, 1)
+            self.assertEqual(display.call_args.args[0], second)
+
+    def test_worker_reports_open_errors_on_gtk_thread(self):
+        """Report a failed initial open and reveal the window."""
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        main_thread = threading.get_ident()
+        error_threads = []
+        with patch.object(window, "show_error",
+            side_effect=lambda *_args: error_threads.append(threading.get_ident()),
+        ):
+            window.startup_pending = True
+            window.open_path(self.settings_file.parent.parent / "missing.md")
+            with self.assertLogs("mark2gtk.viewer", level="ERROR"):
+                self.wait_for(lambda: bool(error_threads))
+        self.assertEqual(error_threads, [main_thread])
+        self.assertTrue(window.get_mapped())
+        self.assertFalse(window.presentation_pending)
+        self.assertFalse(window.document_loading.get_visible())
+
+    def test_change_during_initial_render_is_reloaded(self):
+        """Watch the target before rendering so updates are not missed."""
+        document = self.settings_file.parent.parent / "changing.md"
+        document.write_text("# Old", encoding="utf-8")
+        started = threading.Event()
+        release = threading.Event()
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        self.addCleanup(release.set)
+        calls = []
+
+        def render(path):
+            result = render_html(path.read_text(encoding="utf-8"))
+            calls.append(result)
+            if len(calls) == 1:
+                started.set()
+                if not release.wait(10):
+                    raise TimeoutError("Test render was not released")
+            return result
+
+        with patch("mark2gtk.render.render_file", side_effect=render):
+            window.show_all()
+            window.restore_view_settings()
+            window.open_path(document)
+            self.wait_for(started.is_set)
+            document.write_text("# New", encoding="utf-8")
+            self.wait_for(lambda: window.pending_file_changed)
+            release.set()
+            self.wait_for(
+                lambda: len(calls) >= 2 and window.document_ready
+                and window.outline_store.get_value(
+                    window.outline_store.get_iter_first(), 0
+                ) == "New"
+            )
+
     def test_initial_window_is_revealed_only_after_cached_view_is_ready(self):
         """Hide initial geometry and scrolling transitions on composited desktops."""
         if not Gdk.Screen.get_default().is_composited():
             self.skipTest("The desktop does not support transparent windows")
         document = self.settings_file.parent.parent / "startup.md"
-        document.write_text("# Heading\n\n" + "\n\nParagraph\n" * 500, encoding="utf-8")
+        document.with_name("tall.svg").write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="1800">'
+            '<rect width="100" height="1800" fill="blue"/></svg>',
+            encoding="utf-8",
+        )
+        document.write_text(
+            "# Heading\n\n" + "\n\nParagraph\n" * 250
+            + "\n\n![Tall image](tall.svg)\n\n" + "\n\nParagraph\n" * 250,
+            encoding="utf-8",
+        )
         window = Viewer(self.app)
         self.addCleanup(window.destroy)
         window.state_cache.save(
@@ -360,6 +498,13 @@ class ViewMenuTests(unittest.TestCase):
         self.assertEqual(window.presentation_source_id, 0)
         self.assertFalse(window.side_pane.get_visible())
         self.assertAlmostEqual(window.webview.get_zoom_level(), 1.2)
+        self.assertTrue(
+            self.run_script(
+                window,
+                "document.querySelector('img').complete && "
+                "document.querySelector('img').naturalHeight > 0",
+            ).to_boolean()
+        )
         self.assertAlmostEqual(
             self.run_script(window, "window.mark2viewPosition()").to_double(),
             0.35, delta=0.002,
@@ -371,6 +516,7 @@ class ViewMenuTests(unittest.TestCase):
         self.addCleanup(window.destroy)
         screen = Mock()
         screen.is_composited.return_value = True
+        window.startup_pending = True
         with patch.object(window, "get_screen", return_value=screen):
             window._prepare_initial_presentation()
         self.assertEqual(Gtk.Widget.get_opacity(window), 0.0)
@@ -382,6 +528,7 @@ class ViewMenuTests(unittest.TestCase):
         self.assertEqual(Gtk.Widget.get_opacity(window), 1.0)
         self.assertFalse(window.presentation_pending)
         self.assertEqual(window.presentation_source_id, 0)
+        self.assertTrue(window.get_mapped())
         show_error.assert_called_once_with("Could not restore view.", "invalid state")
 
     def test_startup_timeout_reveals_an_unfinished_window(self):
@@ -403,6 +550,69 @@ class ViewMenuTests(unittest.TestCase):
         self.assertFalse(window.presentation_pending)
         self.assertEqual(Gtk.Widget.get_opacity(window), 1.0)
         self.assertEqual(window.presentation_source_id, 0)
+
+    def test_document_is_covered_until_saved_position_is_restored(self):
+        """Cover the WebView while opening and switching documents."""
+        first = self.settings_file.parent.parent / "first.md"
+        second = first.with_name("second.md")
+        for document in (first, second):
+            document.write_text("# Heading\n\n" + "\n\nParagraph\n" * 500, encoding="utf-8")
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        window.state_cache.save(first, DocumentViewState(reading_position=0.35))
+        window.state_cache.save(second, DocumentViewState(reading_position=0.65))
+        screen = Mock()
+        screen.is_composited.return_value = False
+
+        with patch.object(window, "get_screen", return_value=screen):
+            window.open_path(first)
+        self.assertTrue(window.document_loading.get_visible())
+        window.show_all()
+        window.restore_view_settings()
+        self.assertTrue(window.document_loading.get_visible())
+        self.wait_for(lambda: window.document_ready)
+        self.assertFalse(window.document_loading.get_visible())
+        self.assertAlmostEqual(
+            self.run_script(window, "window.mark2viewPosition()").to_double(),
+            0.35, delta=0.002,
+        )
+
+        window.open_path(second)
+        self.wait_for(lambda: window.path == second)
+        self.assertTrue(window.document_loading.get_visible())
+        self.wait_for(lambda: window.document_ready)
+        self.assertFalse(window.document_loading.get_visible())
+        self.assertEqual(window.document_presentation_source_id, 0)
+        self.assertAlmostEqual(
+            self.run_script(window, "window.mark2viewPosition()").to_double(),
+            0.65, delta=0.002,
+        )
+
+    def test_document_loading_timeout_and_error_reveal_webview(self):
+        """Do not leave the document covered after a timeout or error."""
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        with (
+            patch("mark2gtk.viewer.GLib.timeout_add_seconds", return_value=42) as timeout,
+            patch("mark2gtk.viewer.GLib.source_remove"),
+        ):
+            window._prepare_document_presentation()
+            self.assertTrue(window.document_loading.get_visible())
+            callback = timeout.call_args.args[1]
+            with self.assertLogs("mark2gtk.viewer", level="WARNING"):
+                self.assertFalse(callback())
+            self.assertFalse(window.document_loading.get_visible())
+            self.assertEqual(window.document_presentation_source_id, 0)
+
+            window._prepare_document_presentation()
+            with (
+                patch.object(window, "show_error") as show_error,
+                self.assertLogs("mark2gtk.viewer", level="ERROR"),
+            ):
+                window._state_error("Could not restore view.", ValueError("invalid state"))
+            self.assertFalse(window.document_loading.get_visible())
+            self.assertEqual(window.document_presentation_source_id, 0)
+            show_error.assert_called_once_with("Could not restore view.", "invalid state")
 
     def test_document_cache_restores_and_flushes_on_switch_and_close(self):
         """Restore real scrolling and isolate view state between documents."""
@@ -505,9 +715,12 @@ class ViewMenuTests(unittest.TestCase):
         )
         generation = window.document_generation
         self.assertFalse(window._reload_modified_file())
+        self.wait_for(lambda: window.document_generation > generation)
+        self.assertTrue(window.document_loading.get_visible())
         self.wait_for(
             lambda: window.document_generation > generation and window.document_ready
         )
+        self.assertFalse(window.document_loading.get_visible())
         self.assertAlmostEqual(
             self.run_script(window, "window.mark2viewPosition()").to_double(),
             0.55, delta=0.002,
@@ -567,20 +780,20 @@ class ViewMenuTests(unittest.TestCase):
         window = Viewer(self.app)
         self.addCleanup(window.destroy)
         window.path = Path("/tmp/outline.md")
-        html = '<h1 id="a">Root</h1><h2 id="b">Branch</h2><h3 id="c">Leaf</h3>'
-        window._populate_outline(html)
+        headings = [(1, "Root", "a"), (2, "Branch", "b"), (3, "Leaf", "c")]
+        window._populate_outline(headings)
         window.outline_view.expand_row(Gtk.TreePath.new_from_string("0"), False)
         window.outline_view.expand_row(Gtk.TreePath.new_from_string("0:0"), False)
         window.outline_view.get_selection().select_path(
             Gtk.TreePath.new_from_string("0:0:0")
         )
         saved = replace(window.document_state.outline)
-        window._populate_outline('<h1 id="new">Preface</h1>' + html)
+        window._populate_outline([(1, "Preface", "new")] + headings)
         self.assertTrue(window.outline_view.row_expanded(Gtk.TreePath.new_from_string("1")))
         model, tree_iter = window.outline_view.get_selection().get_selected()
         self.assertEqual(model.get_path(tree_iter).to_string(), "1:0:0")
         self.assertEqual(model.get_value(tree_iter, 2), saved.selected)
-        window._populate_outline('<h1 id="a">Root</h1>')
+        window._populate_outline([(1, "Root", "a")])
         self.assertIsNone(window.outline_view.get_selection().get_selected()[1])
         window._capture_outline_state()
         self.assertIsNone(window.document_state.outline.selected)
@@ -632,6 +845,34 @@ class ViewMenuTests(unittest.TestCase):
         self.assertEqual(restored.get_size(), (900, 700))
         self.assertFalse(restored.get_window().get_state() & Gdk.WindowState.FULLSCREEN)
         self.assertFalse(restored.get_window().get_state() & Gdk.WindowState.MAXIMIZED)
+
+    def test_startup_document_maps_with_saved_window_size(self):
+        """Do not map a file-launch window at its default size before restoring it."""
+        document = self.settings_file.parent.parent / "startup-window.md"
+        document.write_text("# Startup", encoding="utf-8")
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        window.state_cache.save(
+            document, DocumentViewState(window=WindowState(700, 500, maximized=True))
+        )
+        mapped_states = []
+
+        def on_map(*_args):
+            mapped_states.append((window.get_size(), window.get_window().get_state()))
+
+        window.connect("map-event", on_map)
+        window.startup_pending = True
+
+        window.open_path(document)
+
+        self.assertFalse(window.get_mapped())
+        self.wait_for(
+            lambda: window.get_window() is not None
+            and bool(window.get_window().get_state() & Gdk.WindowState.MAXIMIZED)
+        )
+        self.assertNotEqual(mapped_states[0][0], (900, 700))
+        self.assertTrue(mapped_states[0][1] & Gdk.WindowState.MAXIMIZED)
+        self.assertFalse(window.startup_pending)
 
     def test_saved_offscreen_geometry_is_constrained_to_current_monitor(self):
         """Recover a reachable window when an old monitor is unavailable."""
