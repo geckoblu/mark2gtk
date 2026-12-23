@@ -15,13 +15,26 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("WebKit2", "4.1")
-from gi.repository import Gdk, Gio, GLib, Gtk, WebKit2  # pylint: disable=wrong-import-position
+from gi.repository import (
+    Gdk,
+    Gio,
+    GLib,
+    Gtk,
+    WebKit2,
+)  # pylint: disable=wrong-import-position
 
 from mark2.api import HTMLDocument  # pylint: disable=wrong-import-position
 from mark2gtk.render import RenderWorker  # pylint: disable=wrong-import-position
-from mark2gtk.settings import Settings, ViewSetting, settings_path  # pylint: disable=wrong-import-position
+from mark2gtk.settings import (
+    Settings,
+    ViewSetting,
+    settings_path,
+)  # pylint: disable=wrong-import-position
 from mark2gtk.view_state import (  # pylint: disable=wrong-import-position
-    DocumentViewState, ViewStateCache, bounded_number, cache_path,
+    DocumentViewState,
+    ViewStateCache,
+    bounded_number,
+    cache_path,
 )
 
 LOG = logging.getLogger(__name__)
@@ -35,7 +48,7 @@ ZOOM_ORIGINAL_ICONS = (
 )
 
 SIDE_PANE_ICONS = (
-    "xsi-view-sidebar-symbolic",
+    "xsi-sidebar-show-symbolic",
     "view-sidebar-symbolic",
     "sidebar-show-symbolic",
     "pane-show-symbolic",
@@ -134,13 +147,10 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self.presentation_source_id = self.document_presentation_source_id = 0
         self.startup_pending = False
         self.settings = Settings(settings_path())
-        self.settings_error = None
-        try:
-            self.view_settings = self.settings.load_view()
-        except (OSError, ValueError) as error:
-            LOG.exception("Could not load view settings")
-            self.view_settings = {"menubar": True, "toolbar": True}
-            self.settings_error = str(error)
+        self.view_settings = self._load_view_settings()
+        self.recent_files, self.recents_error = [], None
+        self._load_recent_files()
+
         self.document_side_pane = True
 
         layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -157,6 +167,26 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self.add_zoom_toolbar()
         layout.pack_start(self.toolbar, False, False, 0)
         self._add_document_view(layout)
+
+    def _load_view_settings(self) -> dict[str, bool]:
+        """Load visibility preferences or retain the visible defaults."""
+        try:
+            self.settings_error = None
+            return self.settings.load_view()
+        except (OSError, ValueError) as error:
+            LOG.exception("Could not load view settings")
+            self.settings_error = str(error)
+            return {"menubar": True, "toolbar": True}
+
+    def _load_recent_files(self) -> None:
+        """Load recent paths unless the shared settings file is unreadable."""
+        if self.settings_error is not None:
+            return
+        try:
+            self.recent_files = self.settings.load_recent_files()
+        except (OSError, ValueError) as error:
+            LOG.exception("Could not load recent files")
+            self.recents_error = str(error)
 
     def add_file_menu(self) -> None:
         """Create the file menu with Open and Quit actions."""
@@ -175,6 +205,13 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         open_item.set_always_show_image(True)
         open_item.connect("activate", self.on_open)
         file_menu.append(open_item)
+        file_menu.append(Gtk.SeparatorMenuItem())
+
+        self.recents_item = Gtk.MenuItem(label="Recents")
+        self.recents_menu = Gtk.Menu()
+        self.recents_item.set_submenu(self.recents_menu)
+        file_menu.append(self.recents_item)
+        self._refresh_recents_menu()
         file_menu.append(Gtk.SeparatorMenuItem())
 
         quit_item = Gtk.ImageMenuItem(label="Quit")
@@ -235,7 +272,9 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self.outline_view.get_selection().connect("changed", self._on_outline_changed)
 
         self.outline_scroll = Gtk.ScrolledWindow()
-        self.outline_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        self.outline_scroll.set_policy(
+            Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC
+        )
         self.outline_scroll.add(self.outline_view)
         adjustment = self.outline_scroll.get_vadjustment()
         adjustment.connect("changed", self._on_outline_scroll_range)
@@ -277,7 +316,9 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         shortcuts = Gtk.AccelGroup()
         self.add_accel_group(shortcuts)
 
-        def add_shortcut(item: Gtk.MenuItem, shortcut: str, display: bool = True) -> None:
+        def add_shortcut(
+            item: Gtk.MenuItem, shortcut: str, display: bool = True
+        ) -> None:
             key, modifiers = Gtk.accelerator_parse(shortcut)
 
             def activate(_group, _window, _key, _modifiers) -> bool:
@@ -383,6 +424,41 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self._set_side_pane_visible(self.document_side_pane)
         if self.settings_error is not None:
             self.show_error("Could not load view settings.", self.settings_error)
+        if self.recents_error is not None:
+            self.show_error("Could not load recent files.", self.recents_error)
+
+    def _refresh_recents_menu(self) -> None:
+        """Rebuild the File > Recents submenu from the most recent paths."""
+        for item in self.recents_menu.get_children():
+            self.recents_menu.remove(item)
+        if not self.recent_files:
+            empty_item = Gtk.MenuItem(label="No recent files")
+            empty_item.set_sensitive(False)
+            self.recents_menu.append(empty_item)
+        else:
+            for path in self.recent_files:
+                item = Gtk.MenuItem(label=path.name)
+                item.set_tooltip_text(str(path))
+                item.connect("activate", self._on_recent_file, path)
+                self.recents_menu.append(item)
+        self.recents_menu.show_all()
+
+    def _on_recent_file(self, _menu_item: Gtk.MenuItem, path: Path) -> None:
+        """Open the selected recent document."""
+        self.open_path(path)
+
+    def _record_recent_file(self, path: Path) -> None:
+        """Persist a successfully opened document and update its submenu."""
+        self.recent_files = [path] + [
+            recent_path for recent_path in self.recent_files if recent_path != path
+        ]
+        self.recent_files = self.recent_files[:10]
+        self._refresh_recents_menu()
+        try:
+            self.settings.save_recent_file(path)
+        except (OSError, ValueError) as error:
+            LOG.exception("Could not save recent files")
+            self.show_error("Could not save recent files.", str(error))
 
     def _present_initial_window(self) -> None:
         """Show a file-launch window after restoring its saved geometry."""
@@ -422,13 +498,9 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self.side_pane_item.handler_block_by_func(self.on_side_pane_toggled)
         self.side_pane_item.set_active(visible)
         self.side_pane_item.handler_unblock_by_func(self.on_side_pane_toggled)
-        self.side_pane_button.handler_block_by_func(
-            self.on_side_pane_toolbar_toggled
-        )
+        self.side_pane_button.handler_block_by_func(self.on_side_pane_toolbar_toggled)
         self.side_pane_button.set_active(visible)
-        self.side_pane_button.handler_unblock_by_func(
-            self.on_side_pane_toolbar_toggled
-        )
+        self.side_pane_button.handler_unblock_by_func(self.on_side_pane_toolbar_toggled)
 
     def on_fullscreen_toggled(self, item: Gtk.CheckMenuItem) -> None:
         """Enter or leave fullscreen."""
@@ -584,9 +656,9 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
                     self.fullscreen()
                 self.window_configure_time = now
                 self.window_restore_phase = "mode"
-            elif (
-                bool(flags & Gdk.WindowState.FULLSCREEN) == state.fullscreen
-                and (state.fullscreen or bool(flags & Gdk.WindowState.MAXIMIZED) == state.maximized)
+            elif bool(flags & Gdk.WindowState.FULLSCREEN) == state.fullscreen and (
+                state.fullscreen
+                or bool(flags & Gdk.WindowState.MAXIMIZED) == state.maximized
             ):
                 self._finish_window_restore()
                 return False
@@ -601,7 +673,8 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         display = self.get_display()
         monitor = (
             display.get_monitor_at_point(state.x, state.y)
-            if state.x is not None else display.get_monitor_at_window(self.get_window())
+            if state.x is not None
+            else display.get_monitor_at_window(self.get_window())
         )
         if monitor is None:
             LOG.warning("No monitor available to constrain saved window geometry")
@@ -841,12 +914,16 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         state = self.document_state.outline
         state.expanded = expanded
         model, tree_iter = self.outline_view.get_selection().get_selected()
-        state.selected = model.get_value(tree_iter, 2) if tree_iter is not None else None
+        state.selected = (
+            model.get_value(tree_iter, 2) if tree_iter is not None else None
+        )
         if not self.outline_scroll_pending:
             adjustment = self.outline_scroll.get_vadjustment()
             extent = adjustment.get_upper() - adjustment.get_page_size()
             state.scroll = (
-                max(0.0, min(1.0, adjustment.get_value() / extent)) if extent > 0 else 0.0
+                max(0.0, min(1.0, adjustment.get_value() / extent))
+                if extent > 0
+                else 0.0
             )
 
     def _restore_outline_state(self) -> None:
@@ -890,9 +967,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
             self.document_state.pane_width = max(1, self.content.get_position())
             self._schedule_state_save()
 
-    def on_outline_row_activated(
-        self, _view: Gtk.TreeView, tree_path, _column
-    ) -> None:
+    def on_outline_row_activated(self, _view: Gtk.TreeView, tree_path, _column) -> None:
         """Navigate the WebView to the activated heading."""
         tree_iter = self.outline_store.get_iter(tree_path)
         fragment = self.outline_store.get_value(tree_iter, 1)
@@ -973,25 +1048,36 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
             resolved: Path, document: HTMLDocument | None, error: Exception | None
         ) -> None:
             GLib.idle_add(
-                self._render_finished, resolved, document, error, request,
+                self._render_finished,
+                resolved,
+                document,
+                error,
+                request,
             )
 
         self.render_worker.submit(path, finished)
 
     def _render_finished(
-        self, path: Path, document: HTMLDocument | None, error: Exception | None,
+        self,
+        path: Path,
+        document: HTMLDocument | None,
+        error: Exception | None,
         request: tuple[int, int, bool],
     ) -> bool:
         render_request, open_request, opening = request
         if (
-            self.destroyed or self.close_pending or render_request != self.render_request
+            self.destroyed
+            or self.close_pending
+            or render_request != self.render_request
             or open_request != self.open_request
         ):
             return False
         if error is not None:
             action = "open" if opening else "reload"
             LOG.error(
-                "Could not %s %s", action, path,
+                "Could not %s %s",
+                action,
+                path,
                 exc_info=(type(error), error, error.__traceback__),
             )
             if opening:
@@ -1011,7 +1097,9 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
 
         def display() -> None:
             if (
-                self.destroyed or self.close_pending or render_request != self.render_request
+                self.destroyed
+                or self.close_pending
+                or render_request != self.render_request
                 or open_request != self.open_request
             ):
                 return
@@ -1036,6 +1124,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self.displayed_request = self.open_request
         self.reload_after_open = False
         self.path = path
+        self._record_recent_file(path)
         self._prepare_document_presentation()
         self.set_title(f"{path.name} - mark2view")
         try:
@@ -1097,8 +1186,10 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
     def _reload_modified_file(self) -> bool:
         self.reload_source_id = 0
         if (
-            self.path is None or self.displayed_request != self.open_request
-            or self.destroyed or self.close_pending
+            self.path is None
+            or self.displayed_request != self.open_request
+            or self.destroyed
+            or self.close_pending
         ):
             return False
         self._request_render(self.path, opening=False)

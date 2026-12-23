@@ -43,6 +43,8 @@ Omit the filename to open a document using File > Open. Menu icons prefer XApp
 symbolic icons, then standard symbolic icons, then regular theme icons. External
 links open using the system's configured default application. Document JavaScript
 is disabled; the viewer uses its own isolated script to read and restore scrolling.
+File > Recents lists the ten most recently opened documents and is saved in
+`mark2view/settings.json` alongside the view preferences.
 
 The View menu controls the menubar, toolbar, side pane, fullscreen mode, and document zoom.
 The left side pane shows the document heading hierarchy. Activate a heading to

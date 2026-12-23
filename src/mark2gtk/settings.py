@@ -85,3 +85,34 @@ class Settings:
             view.setdefault("toolbar", True)
             view[name] = visible
             write_json(self.path, data)
+
+    def load_recent_files(self) -> list[Path]:
+        """Return up to ten recently opened document paths, newest first."""
+        recent_files = self._validated_recent_files(self._read())
+        return [Path(path) for path in recent_files[:10]]
+
+    def save_recent_file(self, path: Path) -> None:
+        """Move a successfully opened document to the front of the recent list."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.with_name(self.path.name + ".lock")
+        with lock_path.open("a", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = self._read()
+            recent_files = self._validated_recent_files(data)
+            recent_files = [str(path)] + [
+                recent_path
+                for recent_path in recent_files
+                if recent_path != str(path)
+            ]
+            data["recent_files"] = recent_files[:10]
+            write_json(self.path, data)
+
+    @staticmethod
+    def _validated_recent_files(data: dict) -> list[str]:
+        """Return recent paths after validating their persisted representation."""
+        recent_files = data.get("recent_files", [])
+        if not isinstance(recent_files, list) or not all(
+            isinstance(path, str) for path in recent_files
+        ):
+            raise ValueError("Settings 'recent_files' must be a list of paths")
+        return recent_files

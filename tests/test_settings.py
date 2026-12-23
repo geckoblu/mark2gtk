@@ -55,6 +55,28 @@ class SettingsTests(unittest.TestCase):
             {"menubar": False, "toolbar": False},
         )
 
+    def test_recent_files_are_deduplicated_and_limited_to_ten(self):
+        """Keep the ten latest paths in newest-first order."""
+        paths = [Path(self.directory.name) / f"document-{index}.md" for index in range(11)]
+        for path in paths:
+            self.settings.save_recent_file(path)
+        self.settings.save_recent_file(paths[1])
+
+        self.assertEqual(
+            self.settings.load_recent_files(),
+            [paths[1], *list(reversed(paths[2:]))[:9]],
+        )
+
+    def test_invalid_recent_files_are_rejected(self):
+        """Reject malformed recent-file settings rather than hiding the error."""
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text('{"recent_files": [1]}', encoding="utf-8")
+
+        with self.assertRaises(ValueError):
+            self.settings.load_recent_files()
+        with self.assertRaises(ValueError):
+            self.settings.save_recent_file(Path("/tmp/document.md"))
+
     def test_invalid_settings_are_not_overwritten(self):
         """Reject invalid JSON or view values instead of overwriting them."""
         self.path.parent.mkdir(parents=True)

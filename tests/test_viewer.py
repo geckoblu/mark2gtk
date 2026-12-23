@@ -680,7 +680,10 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
             replace(window.state_cache.load(second), window=WindowState()),
             DocumentViewState(False, 0.8, 0.0),
         )
-        self.assertFalse(self.settings_file.exists())
+        self.assertEqual(
+            json.loads(self.settings_file.read_text(encoding="utf-8"))["recent_files"],
+            [str(second.resolve()), str(first.resolve())],
+        )
 
         restored = Viewer(self.app)
         self.addCleanup(restored.destroy)
@@ -929,6 +932,29 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
         self.assertAlmostEqual(window.webview.get_zoom_level(), 1.0)
         self.assertTrue(Gtk.accel_groups_activate(window, Gdk.KEY_m, modifiers))
         self.assertTrue(window.menu_bar.get_visible())
+
+        file_menu = window.menu_bar.get_children()[0].get_submenu()
+        self.assertEqual(
+            [item.get_label() for item in file_menu.get_children()],
+            ["Open", "Recents", "", "Quit"],
+        )
+
+    def test_recents_menu_lists_paths_and_opens_selected_file(self):
+        """Show recent basenames with full-path tooltips and open a selection."""
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        paths = [Path("/tmp/first/document.md"), Path("/tmp/second/document.md")]
+        window.recent_files = paths
+        window._refresh_recents_menu()
+
+        items = window.recents_menu.get_children()
+        self.assertEqual([item.get_label() for item in items], ["document.md"] * 2)
+        self.assertEqual(
+            [item.get_tooltip_text() for item in items], [str(path) for path in paths]
+        )
+        with patch.object(window, "open_path") as open_path:
+            items[1].activate()
+        open_path.assert_called_once_with(paths[1])
 
     def test_zoom_toolbar_and_visibility(self):
         """Keep right-aligned toolbar buttons linked to the zoom actions."""
