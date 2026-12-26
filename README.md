@@ -52,7 +52,11 @@ jump to it in the document. The toolbar provides a side-pane toggle at the far
 left, plus zoom out, zoom in, and original size controls.
 Use Ctrl+Shift+M to restore a hidden menubar, Ctrl+Shift+T to toggle the
 toolbar, F11 for fullscreen, Ctrl++ or Ctrl+- to zoom, and Ctrl+0 for Original
-size (100% zoom). F9 toggles the Side Pane.
+size (100% zoom). F9 toggles the Side Pane. The Edit menu searches the open
+document: Ctrl+F opens the search bar below the document, Ctrl+G finds the next
+match, and Ctrl+Shift+G finds the previous match. The search bar shows the
+current result and total (for example, `2 of 5`), and its dropdown keeps previous
+queries for the current viewer session.
 
 Menubar and toolbar visibility is saved in `mark2view/settings.json` under
 `XDG_CONFIG_HOME` (normally `~/.config`) and restored on the next launch.

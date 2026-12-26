@@ -901,7 +901,7 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
         self.addCleanup(window.destroy)
         window.menu_bar.show_all()
 
-        menu = window.menu_bar.get_children()[1].get_submenu()
+        menu = window.menu_bar.get_children()[2].get_submenu()
         items = menu.get_children()
         self.assertEqual(
             [item.get_label() for item in items],
@@ -936,8 +936,190 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
         file_menu = window.menu_bar.get_children()[0].get_submenu()
         self.assertEqual(
             [item.get_label() for item in file_menu.get_children()],
-            ["Open", "Recents", "", "Quit"],
+            ["Open", "", "Recents", "", "Quit"],
         )
+
+    def test_find_menu_shortcuts_and_bottom_search_bar(self):
+        """Expose document search in Edit and place its bar below the WebView."""
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        window.menu_bar.show_all()
+
+        self.assertEqual(
+            [item.get_label() for item in window.menu_bar.get_children()],
+            ["File", "Edit", "View"],
+        )
+        edit_menu = window.menu_bar.get_children()[1].get_submenu()
+        self.assertEqual(
+            [item.get_label() for item in edit_menu.get_children()],
+            ["Find…", "Find Next", "Find Previous"],
+        )
+        self.assertEqual(
+            [item.get_child().get_accel() for item in edit_menu.get_children()],
+            [
+                (Gdk.KEY_f, Gdk.ModifierType.CONTROL_MASK),
+                (Gdk.KEY_g, Gdk.ModifierType.CONTROL_MASK),
+                (
+                    Gdk.KEY_g,
+                    Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK,
+                ),
+            ],
+        )
+
+        document_pane = window.content.get_child2()
+        self.assertIs(window.find_bar.get_parent(), document_pane)
+        self.assertIs(document_pane.get_children()[-1], window.find_bar)
+        self.assertFalse(window.find_bar.get_visible())
+        self.assertEqual(
+            window.find_next_button.get_size_request(),
+            window.find_previous_button.get_size_request(),
+        )
+        self.assertIsNone(window.find_close_button.get_label())
+        self.assertEqual(
+            window.find_close_button.get_image().get_icon_name()[0],
+            "xsi-window-close-symbolic",
+        )
+
+        window.document_loaded = True
+        window._update_find_actions()
+        self.assertTrue(
+            Gtk.accel_groups_activate(
+                window, Gdk.KEY_f, Gdk.ModifierType.CONTROL_MASK
+            )
+        )
+        self.assertTrue(window.find_bar.get_visible())
+        self.assertTrue(window.find_entry.get_visible())
+        window.show_all()
+        self.assertFalse(window.find_regex_button.get_visible())
+        self.assertFalse(window.find_whole_word_button.get_visible())
+        self.assertTrue(window.find_case_button.get_visible())
+        self.assertTrue(window.find_wrap_button.get_visible())
+
+    def test_find_searches_case_insensitively_and_updates_status(self):
+        """Search current text, expose result navigation, and clear on close."""
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        window.document_loaded = True
+        controller = Mock()
+        window.find_controller = controller
+        self.assertFalse(window.find_regex_button.get_active())
+        self.assertFalse(window.find_case_button.get_active())
+        self.assertFalse(window.find_whole_word_button.get_active())
+        self.assertTrue(window.find_wrap_button.get_active())
+        self.assertEqual(
+            window.find_regex_button.get_image().get_icon_name()[0],
+            "xsi-use-regex-symbolic",
+        )
+        self.assertEqual(
+            window.find_case_button.get_image().get_icon_name()[0],
+            "xsi-text-case-symbolic",
+        )
+        self.assertEqual(
+            window.find_whole_word_button.get_image().get_icon_name()[0],
+            "xsi-search-entire-word-symbolic",
+        )
+        self.assertEqual(
+            window.find_wrap_button.get_image().get_icon_name()[0],
+            "xsi-search-wrap-symbolic",
+        )
+        window.find_entry.set_text("Needle")
+        controller.search_finish.assert_not_called()
+        window._search_document()
+
+        controller.search.assert_called_once_with(
+            "Needle",
+            WebKit2.FindOptions.CASE_INSENSITIVE | WebKit2.FindOptions.WRAP_AROUND,
+            1000,
+        )
+        window._on_find_found(controller, 26)
+        self.assertEqual(window.find_status.get_text(), "1 of 26")
+        self.assertTrue(window.find_next_item.get_sensitive())
+        self.assertTrue(window.find_previous_item.get_sensitive())
+        window.find_next_item.activate()
+        self.assertEqual(window.find_status.get_text(), "1 of 26")
+        window._on_find_found(controller, 1)
+        self.assertEqual(window.find_status.get_text(), "2 of 26")
+        window.find_previous_item.activate()
+        window._on_find_found(controller, 1)
+        self.assertEqual(window.find_status.get_text(), "1 of 26")
+        controller.search_next.assert_called_once_with()
+        controller.search_previous.assert_called_once_with()
+        self.assertEqual(window.find_history, ["Needle"])
+
+        window._on_find_failed(controller)
+        self.assertEqual(window.find_status.get_text(), "0 of 0")
+        self.assertTrue(
+            window._on_find_key_press(
+                window.find_entry, Mock(keyval=Gdk.KEY_Escape)
+            )
+        )
+        self.assertFalse(window.find_bar.get_visible())
+        self.assertEqual(window.find_entry.get_text(), "")
+        controller.search_finish.assert_called()
+
+    def test_find_options_affect_search_and_validate_python_regex(self):
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        window.document_loaded = True
+        controller = Mock()
+        window.find_controller = controller
+        window.find_entry.set_text("Needle")
+
+        window.find_case_button.set_active(True)
+        window.find_whole_word_button.set_active(True)
+        window.find_wrap_button.set_active(False)
+        window._search_document()
+        controller.search.assert_called_with(
+            "Needle",
+            WebKit2.FindOptions.AT_WORD_STARTS,
+            1000,
+        )
+
+        window.find_regex_button.set_active(True)
+        window.find_entry.set_text("[")
+        window.find_search_pending = False
+        window._search_document()
+        self.assertEqual(window.find_status.get_text(), "Invalid regular expression")
+
+    def test_find_controller_finds_rendered_document_text(self):
+        """Search case-insensitively in the rendered open document."""
+        document = self.settings_file.parent.parent / "search.md"
+        document.write_text("Needle here. Another NEEDLE here.", encoding="utf-8")
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        window.show_all()
+        window.restore_view_settings()
+        window.open_path(document)
+        self.wait_for(lambda: window.document_ready)
+
+        found_events = []
+        window.find_controller.connect(
+            "found-text", lambda *_args: found_events.append(True)
+        )
+        window._show_find_bar()
+        window.find_entry.set_text("needle")
+        self.wait_for(
+            lambda: window.find_status.get_text() == "1 of 2" and found_events
+        )
+
+        found_events.clear()
+        window._find_next()
+        self.wait_for(lambda: found_events)
+        self.assertEqual(window.find_status.get_text(), "2 of 2")
+        found_events.clear()
+        window._find_next()
+        self.wait_for(lambda: found_events)
+        self.assertEqual(window.find_status.get_text(), "1 of 2")
+        found_events.clear()
+        window._find_previous()
+        self.wait_for(lambda: found_events)
+        self.assertEqual(window.find_status.get_text(), "2 of 2")
+
+        window._close_find_bar()
+        self.assertEqual(window.find_history, ["needle"])
+        window._show_find_bar()
+        window.find_combo.set_active(0)
+        self.wait_for(lambda: window.find_status.get_text() == "1 of 2")
 
     def test_recents_menu_lists_paths_and_opens_selected_file(self):
         """Show recent basenames with full-path tooltips and open a selection."""
@@ -973,7 +1155,7 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
             [item.get_label() for item in items[2:]],
             ["Zoom out", "Zoom in", "Original size"],
         )
-        menu = window.menu_bar.get_children()[1].get_submenu()
+        menu = window.menu_bar.get_children()[2].get_submenu()
         menu_items = menu.get_children()
         for button, menu_item in zip(items[2:], (menu_items[7], menu_items[6], menu_items[8])):
             self.assertEqual(
@@ -1001,7 +1183,7 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
         self.addCleanup(window.destroy)
         window.show_all()
         window.restore_view_settings()
-        menu = window.menu_bar.get_children()[1].get_submenu()
+        menu = window.menu_bar.get_children()[2].get_submenu()
         menubar_item, toolbar_item = menu.get_children()[:2]
         toolbar_item.set_active(False)
         menubar_item.set_active(False)
@@ -1017,7 +1199,7 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
         self.assertFalse(restored.menu_bar.get_visible())
         self.assertFalse(restored.toolbar.get_visible())
         modifiers = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
-        menu = restored.menu_bar.get_children()[1].get_submenu()
+        menu = restored.menu_bar.get_children()[2].get_submenu()
         self.assertEqual(menu.get_children()[1].get_child().get_accel(), (Gdk.KEY_t, modifiers))
         self.assertTrue(Gtk.accel_groups_activate(restored, Gdk.KEY_t, modifiers))
         self.assertTrue(restored.toolbar.get_visible())
@@ -1031,7 +1213,7 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
         )
         self.assertTrue(Gtk.accel_groups_activate(restored, Gdk.KEY_m, modifiers))
         self.assertTrue(restored.menu_bar.get_visible())
-        menu = restored.menu_bar.get_children()[1].get_submenu()
+        menu = restored.menu_bar.get_children()[2].get_submenu()
         menu.get_children()[1].set_active(True)
         self.assertTrue(restored.toolbar.get_visible())
         self.assertEqual(
@@ -1056,7 +1238,7 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
         window = Viewer(self.app)
         self.addCleanup(window.destroy)
         window.show_all()
-        menu = window.menu_bar.get_children()[1].get_submenu()
+        menu = window.menu_bar.get_children()[2].get_submenu()
         with (
             patch.object(window.settings, "save_view", side_effect=OSError("write failed")),
             patch.object(window, "show_error") as show_error,
