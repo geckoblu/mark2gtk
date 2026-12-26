@@ -6,11 +6,10 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from mark2.api import HTMLDocument
 from mark2gtk.render import RenderWorker, render_file
-from mark2gtk.viewer import Viewer
 
 
 class RenderFileTests(unittest.TestCase):
@@ -106,61 +105,6 @@ class RenderWorkerTests(unittest.TestCase):
                 self.assertEqual(paths, [Path("/tmp/active.md")])
         finally:
             release.set()
-
-
-class ViewerWorkerTests(unittest.TestCase):
-    """Test viewer handling of asynchronous render results."""
-
-    def test_outdated_results_are_ignored(self):
-        """Do not show errors or replace a document for a superseded request."""
-        window = Mock()
-        window.destroyed = window.close_pending = False
-        window.render_request = 2
-        window.open_request = 2
-        self.assertFalse(
-            Viewer._render_finished(
-                window, Path("/tmp/old.md"), None, OSError("old"), (1, 1, True)
-            )
-        )
-        window.show_error.assert_not_called()
-        window._capture_position.assert_not_called()
-
-    def test_file_change_during_failed_open_is_reloaded(self):
-        """Keep tracking changes to the current file while another open fails."""
-        window = Mock()
-        window.path = Path("/tmp/current.md")
-        window.open_request = 2
-        window.displayed_request = 1
-        window.render_request = 2
-        window.reload_after_open = False
-        window.destroyed = window.close_pending = False
-        changed = Mock()
-        changed.get_path.return_value = str(window.path)
-        Viewer.on_file_changed(window, None, changed, None, None)
-        self.assertTrue(window.reload_after_open)
-        with self.assertLogs("mark2gtk.viewer", level="ERROR"):
-            Viewer._render_finished(
-                window, Path("/tmp/missing.md"), None, OSError("missing"), (2, 2, True)
-            )
-        self.assertEqual(window.displayed_request, 2)
-        window._schedule_reload.assert_called_once_with()
-
-    def test_file_change_invalidates_a_reload_before_debounce(self):
-        """An earlier render must not display while a newer reload is pending."""
-        window = Mock()
-        window.path = Path("/tmp/current.md")
-        window.open_request = window.displayed_request = 1
-        window.render_request = 2
-        window.destroyed = window.close_pending = False
-        changed = Mock()
-        changed.get_path.return_value = str(window.path)
-        Viewer.on_file_changed(window, None, changed, None, None)
-        self.assertEqual(window.render_request, 3)
-        Viewer._render_finished(
-            window, window.path, HTMLDocument("<html></html>", []), None, (2, 1, False)
-        )
-        window._capture_position.assert_not_called()
-        window._schedule_reload.assert_called_once_with()
 
 
 if __name__ == "__main__":

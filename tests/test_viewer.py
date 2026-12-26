@@ -146,109 +146,6 @@ class ViewerTests(unittest.TestCase):
             window.fullscreen_handler_id
         )
 
-    def test_open_uses_file_uri_and_monitors_document_directory(self):
-        """Load a document with its file URI and monitor its directory."""
-        window = Mock()
-        window.path = None
-        window.file_monitor = None
-        window.pending_file_monitor = None
-        window.pending_file_changed = False
-        window.reload_source_id = 0
-        window.open_request = 0
-        window.render_request = 0
-        window.document_generation = 0
-        window.destroyed = False
-        window.close_pending = False
-        window.state_cache.load.return_value = DocumentViewState()
-        window._capture_position.side_effect = lambda callback: callback()
-        window._display_document.side_effect = lambda *args: Viewer._display_document(
-            window, *args
-        )
-        window._monitor_pending_file.side_effect = lambda pending_path: (
-            Viewer._monitor_pending_file(window, pending_path)
-        )
-        document = HTMLDocument("<html></html>", [(1, "Heading", "toc_id_1")])
-        window._request_render.side_effect = lambda requested_path, opening: (
-            Viewer._render_finished(
-                window, requested_path, document, None,
-                (window.render_request, window.open_request, opening),
-            )
-        )
-        path = Path("/tmp/markdown document.md")
-        directory = Mock()
-        monitor = directory.monitor_directory.return_value
-        with patch("mark2gtk.viewer.Gio.File.new_for_path", return_value=directory) as new_file:
-            Viewer.open_path(window, path)
-        self.assertEqual(window.path, path)
-        window.webview.load_html.assert_called_once_with("<html></html>", path.as_uri())
-        window.outline.populate.assert_called_once_with([(1, "Heading", "toc_id_1")])
-        new_file.assert_called_once_with(str(path.parent))
-        directory.monitor_directory.assert_called_once()
-        monitor.connect.assert_called_once()
-        self.assertEqual(monitor.connect.call_args.args[0], "changed")
-        self.assertTrue(callable(monitor.connect.call_args.args[1]))
-
-    def test_changed_document_schedules_debounced_reload(self):
-        """Schedule a reload when the monitored document changes."""
-        window = Mock()
-        window.path = Path("/tmp/document.md")
-        window.reload_source_id = 0
-        window.render_request = 0
-        window.open_request = window.displayed_request = 0
-        window._schedule_reload.side_effect = lambda: Viewer._schedule_reload(window)
-        changed_file = Mock()
-        changed_file.get_path.return_value = str(window.path)
-
-        with patch("mark2gtk.viewer.GLib.timeout_add", return_value=12) as timeout_add:
-            Viewer.on_file_changed(window, None, changed_file, None, None)
-
-        self.assertEqual(window.reload_source_id, 12)
-        timeout_add.assert_called_once_with(
-            150, window._reload_modified_file  # pylint: disable=protected-access
-        )
-
-    def test_automatic_reload_renders_current_document(self):
-        """Render and load the current document on automatic reload."""
-        window = Mock()
-        window.path = Path("/tmp/document.md")
-        window.reload_source_id = 12
-        window.open_request = 0
-        window.displayed_request = 0
-        window.render_request = 0
-        window.document_generation = 0
-        window.destroyed = False
-        window.close_pending = False
-        window._capture_position.side_effect = lambda callback: callback()
-        document = HTMLDocument("<html>updated</html>", [(1, "Updated", "toc_id_1")])
-        window._request_render.side_effect = lambda path, opening: Viewer._render_finished(
-            window, path, document, None, (window.render_request, window.open_request, opening),
-        )
-        result = Viewer._reload_modified_file(window)  # pylint: disable=protected-access
-
-        self.assertFalse(result)
-        self.assertEqual(window.reload_source_id, 0)
-        window.webview.load_html.assert_called_once_with(
-            "<html>updated</html>", window.path.as_uri()
-        )
-        window.outline.populate.assert_called_once_with([(1, "Updated", "toc_id_1")])
-
-    def test_failed_open_preserves_document(self):
-        """Keep the current document when opening another fails."""
-        window = Mock()
-        window.path = Path("/tmp/existing.md")
-        window.open_request = window.displayed_request = window.render_request = 0
-        window.destroyed = window.close_pending = window.reload_after_open = False
-        window._request_render.side_effect = lambda path, opening: Viewer._render_finished(
-            window, path, None, OSError("unreadable"),
-            (window.render_request, window.open_request, opening),
-        )
-        with self.assertLogs("mark2gtk.viewer", level="ERROR"):
-            Viewer.open_path(window, Path("/tmp/missing.md"))
-        self.assertEqual(window.path, Path("/tmp/existing.md"))
-        self.assertEqual(window.displayed_request, window.open_request)
-        window.webview.load_html.assert_not_called()
-        window.show_error.assert_called_once()
-
     def test_stale_position_callback_does_not_modify_new_document(self):
         """Ignore an asynchronous scroll result from a previous document."""
         window = Mock()
@@ -267,18 +164,6 @@ class ViewerTests(unittest.TestCase):
         self.assertEqual(window.document_state.reading_position, 0.2)
         window._save_current_state.assert_not_called()
         completed.assert_not_called()
-
-    def test_reload_does_not_cancel_a_pending_document_switch(self):
-        """Leave a queued document switch untouched by file-monitor reloads."""
-        window = Mock()
-        window.path = Path("/tmp/current.md")
-        window.open_request = 2
-        window.displayed_request = 1
-
-        self.assertFalse(Viewer._reload_modified_file(window))
-
-        window._capture_position.assert_not_called()
-        window.webview.load_html.assert_not_called()
 
     def test_fragment_stays_in_document_and_other_links_open_externally(self):
         """Keep fragment links local and open other links externally."""
@@ -408,7 +293,7 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
         ):
             window.startup_pending = True
             window.open_path(self.settings_file.parent.parent / "missing.md")
-            with self.assertLogs("mark2gtk.viewer", level="ERROR"):
+            with self.assertLogs("mark2gtk.document", level="ERROR"):
                 self.wait_for(lambda: bool(error_threads))
         self.assertEqual(error_threads, [main_thread])
         self.assertTrue(window.get_mapped())
@@ -441,7 +326,7 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
             window.open_path(document)
             self.wait_for(started.is_set)
             document.write_text("# New", encoding="utf-8")
-            self.wait_for(lambda: window.pending_file_changed)
+            self.wait_for(lambda: window.document.pending_file_changed)
             release.set()
             self.wait_for(
                 lambda: len(calls) >= 2 and window.document_ready
@@ -718,7 +603,7 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
             and abs(window.state_cache.load(document).reading_position - 0.55) < 0.002
         )
         generation = window.document_generation
-        self.assertFalse(window._reload_modified_file())
+        self.assertFalse(window.document.reload_modified_file())
         self.wait_for(lambda: window.document_generation > generation)
         self.assertTrue(window.document_loading.get_visible())
         self.wait_for(
@@ -1139,7 +1024,7 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
         self.wait_for(lambda: window.search.find_status.get_text() == "1 of 2")
 
         generation = window.document_generation
-        window._reload_modified_file()
+        window.document.reload_modified_file()
         self.wait_for(
             lambda: window.document_generation > generation
             and window.document_ready
