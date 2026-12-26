@@ -769,11 +769,11 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
         self.addCleanup(window.destroy)
         window.show_all()
         window.document_state.window = WindowState(10000, 10000, -100000, -100000)
-        configured = window.window_configure_time
-        window._apply_normal_geometry()
+        configured = window.window_geometry.configure_time
+        window.window_geometry.apply_normal_geometry()
         monitor = window.get_display().get_monitor_at_point(-100000, -100000)
         area = monitor.get_workarea()
-        self.wait_for(lambda: window.window_configure_time > configured)
+        self.wait_for(lambda: window.window_geometry.configure_time > configured)
         self.assertLessEqual(window.get_size().width, area.width)
         self.wait_for(
             lambda: window.get_position().root_x >= area.x

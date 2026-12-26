@@ -38,6 +38,7 @@ from mark2gtk.view_state import (  # pylint: disable=wrong-import-position
     bounded_number,
     cache_path,
 )
+from mark2gtk.window_geometry import WindowGeometry  # pylint: disable=wrong-import-position
 
 LOG = logging.getLogger(__name__)
 
@@ -149,11 +150,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self.state_error_reported = False
         self.state_cache = ViewStateCache(cache_path())
         self.document_state = DocumentViewState()
-        self.window_restore_source_id = 0
-        self.window_geometry_source_id = 0
-        self.window_restore_phase = None
-        self.window_restore_deadline = 0
-        self.window_configure_time = 0
+        self.window_geometry = WindowGeometry(self)
         self.presentation_pending = False
         self.presentation_source_id = self.document_presentation_source_id = 0
         self.startup_pending = False
@@ -302,7 +299,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         document_view = self._create_document_container()
         self.connect("delete-event", self._on_delete)
         self.connect("destroy", self._on_destroy)
-        self.connect("configure-event", self._on_window_configure)
+        self.connect("configure-event", self.window_geometry.on_configure)
 
         self.outline = Outline(
             lambda: self.document_state.outline,
@@ -533,12 +530,12 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
 
     def maximize(self) -> None:  # pylint: disable=arguments-differ
         """Snapshot normal geometry before requesting maximization."""
-        self._capture_window_state()
+        self.window_geometry.capture()
         super().maximize()
 
     def fullscreen(self) -> None:  # pylint: disable=arguments-differ
         """Snapshot normal geometry before requesting fullscreen."""
-        self._capture_window_state()
+        self.window_geometry.capture()
         super().fullscreen()
 
     def on_window_state(self, _window, event) -> bool:
@@ -548,67 +545,8 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
             self.fullscreen_item.handler_block(self.fullscreen_handler_id)
             self.fullscreen_item.set_active(active)
             self.fullscreen_item.handler_unblock(self.fullscreen_handler_id)
-        if self.path is not None and self.window_restore_phase is None:
-            self.document_state.window.maximized = bool(
-                event.new_window_state & Gdk.WindowState.MAXIMIZED
-            )
-            self.document_state.window.fullscreen = bool(
-                event.new_window_state & Gdk.WindowState.FULLSCREEN
-            )
-            self._schedule_state_save()
+        self.window_geometry.on_window_state(event)
         return False
-
-    def _on_window_configure(self, _window, _event) -> bool:
-        self.window_configure_time = GLib.get_monotonic_time()
-        if self.window_restore_phase is None and not self.close_pending:
-            if self.window_geometry_source_id:
-                GLib.source_remove(self.window_geometry_source_id)
-            self.window_geometry_source_id = GLib.timeout_add(
-                150, self._finish_window_configure
-            )
-            self._schedule_state_save()
-        return False
-
-    def _finish_window_configure(self) -> bool:
-        self.window_geometry_source_id = 0
-        self._capture_window_state()
-        return False
-
-    def _capture_window_state(self) -> None:
-        if self.path is None or self.window_restore_phase is not None or self.destroyed:
-            return
-        window = self.get_window()
-        if window is None:
-            return
-        flags = window.get_state()
-        state = self.document_state.window
-        state.maximized = bool(flags & Gdk.WindowState.MAXIMIZED)
-        state.fullscreen = bool(flags & Gdk.WindowState.FULLSCREEN)
-        if not (state.maximized or state.fullscreen):
-            state.width, state.height = self.get_size()
-            state.x, state.y = self.get_position()
-
-    def _restore_window_state(self) -> None:
-        """Restore normal geometry before requesting maximized/fullscreen modes."""
-        if self.window_restore_source_id:
-            GLib.source_remove(self.window_restore_source_id)
-        self.window_restore_phase = "normal"
-        self.window_restore_deadline = GLib.get_monotonic_time() + 5_000_000
-        if not self.get_mapped():
-            self._prepare_initial_presentation()
-            self.realize()
-            self._apply_normal_geometry()
-            self.content.set_position(self.document_state.pane_width)
-            self.window_configure_time = GLib.get_monotonic_time()
-            self.window_restore_phase = "mode"
-            if self.document_state.window.maximized:
-                self.maximize()
-            if self.document_state.window.fullscreen:
-                self.fullscreen()
-        else:
-            self.unfullscreen()
-            self.unmaximize()
-        self.window_restore_source_id = GLib.timeout_add(50, self._restore_window_step)
 
     def _prepare_initial_presentation(self) -> None:
         """Allow mapped layout without displaying intermediate startup frames."""
@@ -650,73 +588,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self.document_loading.hide()
         return False
 
-    def _restore_window_step(self) -> bool:
-        state = self.document_state.window
-        now = GLib.get_monotonic_time()
-        window = self.get_window()
-        if self.destroyed or window is None:
-            self.window_restore_source_id = 0
-            self.window_restore_phase = None
-            return False
-        flags = window.get_state()
-        modes = Gdk.WindowState.FULLSCREEN | Gdk.WindowState.MAXIMIZED
-        if self.window_restore_phase == "normal" and not flags & modes:
-            self._apply_normal_geometry()
-            self.window_configure_time = now
-            self.window_restore_phase = "geometry"
-        elif now - self.window_configure_time >= 150_000:
-            if self.window_restore_phase == "geometry":
-                self.content.set_position(
-                    min(
-                        self.document_state.pane_width,
-                        self.content.get_property("max-position"),
-                    )
-                )
-                if state.maximized:
-                    self.maximize()
-                if state.fullscreen:
-                    self.fullscreen()
-                self.window_configure_time = now
-                self.window_restore_phase = "mode"
-            elif bool(flags & Gdk.WindowState.FULLSCREEN) == state.fullscreen and (
-                state.fullscreen
-                or bool(flags & Gdk.WindowState.MAXIMIZED) == state.maximized
-            ):
-                self._finish_window_restore()
-                return False
-        if now >= self.window_restore_deadline:
-            LOG.warning("The window manager did not finish restoring document geometry")
-            self._finish_window_restore()
-            return False
-        return True
-
-    def _apply_normal_geometry(self) -> None:
-        state = self.document_state.window
-        display = self.get_display()
-        monitor = (
-            display.get_monitor_at_point(state.x, state.y)
-            if state.x is not None
-            else display.get_monitor_at_window(self.get_window())
-        )
-        if monitor is None:
-            LOG.warning("No monitor available to constrain saved window geometry")
-            self.resize(state.width, state.height)
-            if state.x is not None:
-                self.move(state.x, state.y)
-            return
-        area = monitor.get_workarea()
-        width, height = min(state.width, area.width), min(state.height, area.height)
-        self.resize(width, height)
-        if state.x is not None:
-            self.move(
-                max(area.x, min(state.x, area.x + area.width - width)),
-                max(area.y, min(state.y, area.y + area.height - height)),
-            )
-
-    def _finish_window_restore(self) -> None:
-        self.window_restore_source_id = 0
-        self.window_restore_phase = None
-        self._capture_window_state()
+    def _window_restore_finished(self) -> None:
         self.outline.restore_scroll()
         if self.document_loaded:
             self._restore_reading_position(self.search.search_document)
@@ -758,7 +630,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         if self.path is not None:
             if not self.destroyed:
                 self.outline.capture()
-                self._capture_window_state()
+                self.window_geometry.capture()
             try:
                 self.state_cache.save(self.path, self.document_state)
                 self.state_error_reported = False
@@ -796,7 +668,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
             return
         self.document_loaded = True
         self.search.update_actions()
-        if self.window_restore_phase is None:
+        if self.window_geometry.restore_phase is None:
             self._restore_reading_position(self.search.search_document)
 
     def _restore_reading_position(
@@ -886,19 +758,14 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         if self.presentation_source_id:
             GLib.source_remove(self.presentation_source_id)
             self.presentation_source_id = 0
-        if self.window_geometry_source_id:
-            GLib.source_remove(self.window_geometry_source_id)
-            self.window_geometry_source_id = 0
-        if self.window_restore_source_id:
-            GLib.source_remove(self.window_restore_source_id)
-            self.window_restore_source_id = 0
+        self.window_geometry.close()
         if self.position_source_id:
             GLib.source_remove(self.position_source_id)
             self.position_source_id = 0
         self._save_current_state()
 
     def _on_pane_width_changed(self, _paned, _property) -> None:
-        if self.window_restore_phase is None and not self.outline.restoring:
+        if self.window_geometry.restore_phase is None and not self.outline.restoring:
             self.document_state.pane_width = max(1, self.content.get_position())
             self._schedule_state_save()
 
@@ -962,7 +829,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
             self._state_error("Could not load document view state.", error)
         self._set_side_pane_visible(self.document_state.side_pane)
         self.webview.set_zoom_level(self.document_state.zoom)
-        self._restore_window_state()
+        self.window_geometry.restore()
         self._present_initial_window()
         changed_while_opening = self.document.activate_monitor(path)
         self.webview.load_html(document.html, path.as_uri())

@@ -104,7 +104,8 @@ configuration uses this checkout with `/usr/bin/python3`. The search bar and
 its WebKit search controller are implemented in `src/mark2gtk/search.py`; the
 document outline is implemented in `src/mark2gtk/outline.py`. Document render
 requests and file monitoring are coordinated by `src/mark2gtk/document.py`,
-using the background worker in `src/mark2gtk/render.py`.
+using the background worker in `src/mark2gtk/render.py`. Window geometry and
+mode restoration are handled by `src/mark2gtk/window_geometry.py`.
 
 To install the `mark2view` and `mark2viewer` commands in a virtual environment
 that can access the system's GTK and Python packages:
