@@ -181,7 +181,7 @@ class ViewerTests(unittest.TestCase):
             Viewer.open_path(window, path)
         self.assertEqual(window.path, path)
         window.webview.load_html.assert_called_once_with("<html></html>", path.as_uri())
-        window._populate_outline.assert_called_once_with([(1, "Heading", "toc_id_1")])
+        window.outline.populate.assert_called_once_with([(1, "Heading", "toc_id_1")])
         new_file.assert_called_once_with(str(path.parent))
         directory.monitor_directory.assert_called_once()
         monitor.connect.assert_called_once()
@@ -230,7 +230,7 @@ class ViewerTests(unittest.TestCase):
         window.webview.load_html.assert_called_once_with(
             "<html>updated</html>", window.path.as_uri()
         )
-        window._populate_outline.assert_called_once_with([(1, "Updated", "toc_id_1")])
+        window.outline.populate.assert_called_once_with([(1, "Updated", "toc_id_1")])
 
     def test_failed_open_preserves_document(self):
         """Keep the current document when opening another fails."""
@@ -445,8 +445,8 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
             release.set()
             self.wait_for(
                 lambda: len(calls) >= 2 and window.document_ready
-                and window.outline_store.get_value(
-                    window.outline_store.get_iter_first(), 0
+                and window.outline.store.get_value(
+                    window.outline.store.get_iter_first(), 0
                 ) == "New"
             )
 
@@ -645,8 +645,9 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
             self.run_script(window, "typeof window.documentScriptRan", None)
 
         generation = window.document_generation
-        window.on_outline_row_activated(
-            window.outline_view, Gtk.TreePath.new_from_indices([0, 0]), None
+        window.outline.view.emit(
+            "row-activated", Gtk.TreePath.new_from_indices([0, 0]),
+            window.outline.view.get_column(0),
         )
         self.assertTrue(
             0.45 < self.run_script(window, "window.mark2viewPosition()").to_double() < 0.6
@@ -744,12 +745,12 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
         window.open_path(document)
         self.wait_for(lambda: window.document_ready)
         window.content.set_position(320)
-        window.outline_view.expand_row(Gtk.TreePath.new_from_string("0"), False)
-        window.outline_view.expand_row(Gtk.TreePath.new_from_string("0:0"), False)
-        window.outline_view.get_selection().select_path(
+        window.outline.view.expand_row(Gtk.TreePath.new_from_string("0"), False)
+        window.outline.view.expand_row(Gtk.TreePath.new_from_string("0:0"), False)
+        window.outline.view.get_selection().select_path(
             Gtk.TreePath.new_from_string("0:0:60")
         )
-        adjustment = window.outline_scroll.get_vadjustment()
+        adjustment = window.outline.scroll.get_vadjustment()
         self.wait_for(lambda: adjustment.get_upper() > adjustment.get_page_size())
         adjustment.set_value(
             0.6 * (adjustment.get_upper() - adjustment.get_page_size())
@@ -768,14 +769,14 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
         restored.restore_view_settings()
         restored.open_path(document)
         self.wait_for(lambda: restored.document_ready)
-        self.assertTrue(restored.outline_view.row_expanded(Gtk.TreePath.new_from_string("0")))
+        self.assertTrue(restored.outline.view.row_expanded(Gtk.TreePath.new_from_string("0")))
         self.assertTrue(
-            restored.outline_view.row_expanded(Gtk.TreePath.new_from_string("0:0"))
+            restored.outline.view.row_expanded(Gtk.TreePath.new_from_string("0:0"))
         )
-        model, tree_iter = restored.outline_view.get_selection().get_selected()
+        model, tree_iter = restored.outline.view.get_selection().get_selected()
         self.assertEqual(model.get_value(tree_iter, 2), saved.outline.selected)
         self.assertEqual(restored.content.get_position(), 320)
-        restored._capture_outline_state()
+        restored.outline.capture()
         self.assertAlmostEqual(restored.document_state.outline.scroll, 0.6, delta=0.01)
 
     def test_outline_keys_survive_insertions_and_ignore_removed_headings(self):
@@ -784,21 +785,21 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
         self.addCleanup(window.destroy)
         window.path = Path("/tmp/outline.md")
         headings = [(1, "Root", "a"), (2, "Branch", "b"), (3, "Leaf", "c")]
-        window._populate_outline(headings)
-        window.outline_view.expand_row(Gtk.TreePath.new_from_string("0"), False)
-        window.outline_view.expand_row(Gtk.TreePath.new_from_string("0:0"), False)
-        window.outline_view.get_selection().select_path(
+        window.outline.populate(headings)
+        window.outline.view.expand_row(Gtk.TreePath.new_from_string("0"), False)
+        window.outline.view.expand_row(Gtk.TreePath.new_from_string("0:0"), False)
+        window.outline.view.get_selection().select_path(
             Gtk.TreePath.new_from_string("0:0:0")
         )
         saved = replace(window.document_state.outline)
-        window._populate_outline([(1, "Preface", "new")] + headings)
-        self.assertTrue(window.outline_view.row_expanded(Gtk.TreePath.new_from_string("1")))
-        model, tree_iter = window.outline_view.get_selection().get_selected()
+        window.outline.populate([(1, "Preface", "new")] + headings)
+        self.assertTrue(window.outline.view.row_expanded(Gtk.TreePath.new_from_string("1")))
+        model, tree_iter = window.outline.view.get_selection().get_selected()
         self.assertEqual(model.get_path(tree_iter).to_string(), "1:0:0")
         self.assertEqual(model.get_value(tree_iter, 2), saved.selected)
-        window._populate_outline([(1, "Root", "a")])
-        self.assertIsNone(window.outline_view.get_selection().get_selected()[1])
-        window._capture_outline_state()
+        window.outline.populate([(1, "Root", "a")])
+        self.assertIsNone(window.outline.view.get_selection().get_selected()[1])
+        window.outline.capture()
         self.assertIsNone(window.document_state.outline.selected)
         self.assertEqual(window.document_state.outline.expanded, [])
         window.path = None

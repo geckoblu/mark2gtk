@@ -24,6 +24,7 @@ from gi.repository import (
 )  # pylint: disable=wrong-import-position
 
 from mark2.api import HTMLDocument  # pylint: disable=wrong-import-position
+from mark2gtk.outline import Outline  # pylint: disable=wrong-import-position
 from mark2gtk.render import RenderWorker  # pylint: disable=wrong-import-position
 from mark2gtk.search import Search  # pylint: disable=wrong-import-position
 from mark2gtk.settings import (
@@ -152,8 +153,6 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self.state_error_reported = False
         self.state_cache = ViewStateCache(cache_path())
         self.document_state = DocumentViewState()
-        self.outline_restoring = False
-        self.outline_scroll_pending = False
         self.window_restore_source_id = 0
         self.window_geometry_source_id = 0
         self.window_restore_phase = None
@@ -309,36 +308,13 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self.connect("destroy", self._on_destroy)
         self.connect("configure-event", self._on_window_configure)
 
-        self.side_pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        heading_label = Gtk.Label(label="Document Outline")
-        heading_label.set_halign(Gtk.Align.START)
-        heading_label.set_margin_left(8)
-        heading_label.set_margin_right(8)
-        heading_label.set_margin_top(6)
-        heading_label.set_margin_bottom(6)
-        self.side_pane.pack_start(heading_label, False, False, 0)
-
-        self.outline_store = Gtk.TreeStore(str, str, str)
-        self.outline_view = Gtk.TreeView(model=self.outline_store)
-        self.outline_view.set_headers_visible(False)
-        renderer = Gtk.CellRendererText()
-        column = Gtk.TreeViewColumn("Heading", renderer, text=0)
-        self.outline_view.append_column(column)
-        self.outline_view.connect("row-activated", self.on_outline_row_activated)
-        self.outline_view.connect("row-expanded", self._on_outline_changed)
-        self.outline_view.connect("row-collapsed", self._on_outline_changed)
-        self.outline_view.get_selection().connect("changed", self._on_outline_changed)
-
-        self.outline_scroll = Gtk.ScrolledWindow()
-        self.outline_scroll.set_policy(
-            Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC
+        self.outline = Outline(
+            lambda: self.document_state.outline,
+            lambda: self.path is not None,
+            self._schedule_state_save,
+            self._navigate_to_heading,
         )
-        self.outline_scroll.add(self.outline_view)
-        adjustment = self.outline_scroll.get_vadjustment()
-        adjustment.connect("changed", self._on_outline_scroll_range)
-        adjustment.connect("value-changed", self._on_outline_scroll_changed)
-        self.side_pane.pack_start(self.outline_scroll, True, True, 0)
-        self.side_pane.set_size_request(220, -1)
+        self.side_pane = self.outline.widget
 
         self.content = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
         self.content.pack1(self.side_pane, resize=False, shrink=False)
@@ -745,7 +721,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self.window_restore_source_id = 0
         self.window_restore_phase = None
         self._capture_window_state()
-        self._restore_outline_scroll()
+        self.outline.restore_scroll()
         if self.document_loaded:
             self._restore_reading_position(self.search.search_document)
 
@@ -785,7 +761,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
             self.state_source_id = 0
         if self.path is not None:
             if not self.destroyed:
-                self._capture_outline_state()
+                self.outline.capture()
                 self._capture_window_state()
             try:
                 self.state_cache.save(self.path, self.document_state)
@@ -811,8 +787,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
             return
         self.document_state.reading_position = data["position"]
         self.document_ready = True
-        self._restore_outline_scroll()
-        self.outline_scroll_pending = False
+        self.outline.finish_scroll_restore()
         self._reveal_document_presentation()
         self._reveal_initial_presentation()
         if not self.position_source_id:
@@ -928,104 +903,10 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self._save_current_state()
         self._stop_watching()
 
-    def _populate_outline(self, headings: list[tuple[int, str, str]]) -> None:
-        """Replace the outline tree with the document headings."""
-        self.outline_restoring = True
-        self.outline_scroll_pending = True
-        self.outline_store.clear()
-        parents = {}
-        counts = {}
-        for level, title, fragment in headings:
-            parent = None
-            lineage = []
-            for candidate_level in range(level - 1, 0, -1):
-                if candidate_level in parents:
-                    parent, lineage = parents[candidate_level]
-                    break
-            sibling = (json.dumps(lineage), title)
-            counts[sibling] = counts.get(sibling, 0) + 1
-            lineage = lineage + [(title, counts[sibling])]
-            key = json.dumps(lineage)
-            iter_heading = self.outline_store.append(parent, (title, fragment, key))
-            parents[level] = (iter_heading, lineage)
-            for stale_level in list(parents):
-                if stale_level > level:
-                    del parents[stale_level]
-        self._restore_outline_state()
-        self.outline_restoring = False
-
-    def _capture_outline_state(self) -> None:
-        if self.outline_restoring or self.path is None:
-            return
-        expanded = []
-
-        def collect(model, path, tree_iter, _data):
-            if self.outline_view.row_expanded(path):
-                expanded.append(model.get_value(tree_iter, 2))
-            return False
-
-        self.outline_store.foreach(collect, None)
-        state = self.document_state.outline
-        state.expanded = expanded
-        model, tree_iter = self.outline_view.get_selection().get_selected()
-        state.selected = (
-            model.get_value(tree_iter, 2) if tree_iter is not None else None
-        )
-        if not self.outline_scroll_pending:
-            adjustment = self.outline_scroll.get_vadjustment()
-            extent = adjustment.get_upper() - adjustment.get_page_size()
-            state.scroll = (
-                max(0.0, min(1.0, adjustment.get_value() / extent))
-                if extent > 0
-                else 0.0
-            )
-
-    def _restore_outline_state(self) -> None:
-        paths = {}
-
-        def collect(model, path, tree_iter, _data):
-            paths[model.get_value(tree_iter, 2)] = path.copy()
-            return False
-
-        self.outline_store.foreach(collect, None)
-        state = self.document_state.outline
-        for path in sorted(
-            (paths[key] for key in state.expanded if key in paths),
-            key=lambda path: path.get_depth(),
-        ):
-            self.outline_view.expand_row(path, False)
-        if state.selected in paths:
-            self.outline_view.get_selection().select_path(paths[state.selected])
-
-    def _on_outline_changed(self, *_args) -> None:
-        if not self.outline_restoring:
-            self._capture_outline_state()
-            self._schedule_state_save()
-
-    def _restore_outline_scroll(self) -> None:
-        adjustment = self.outline_scroll.get_vadjustment()
-        extent = max(0.0, adjustment.get_upper() - adjustment.get_page_size())
-        adjustment.set_value(self.document_state.outline.scroll * extent)
-
-    def _on_outline_scroll_range(self, _adjustment) -> None:
-        if self.outline_scroll_pending:
-            self._restore_outline_scroll()
-
-    def _on_outline_scroll_changed(self, _adjustment) -> None:
-        if not self.outline_restoring and not self.outline_scroll_pending:
-            self._capture_outline_state()
-            self._schedule_state_save()
-
     def _on_pane_width_changed(self, _paned, _property) -> None:
-        if self.window_restore_phase is None and not self.outline_restoring:
+        if self.window_restore_phase is None and not self.outline.restoring:
             self.document_state.pane_width = max(1, self.content.get_position())
             self._schedule_state_save()
-
-    def on_outline_row_activated(self, _view: Gtk.TreeView, tree_path, _column) -> None:
-        """Navigate the WebView to the activated heading."""
-        tree_iter = self.outline_store.get_iter(tree_path)
-        fragment = self.outline_store.get_value(tree_iter, 1)
-        self._navigate_to_heading(fragment)
 
     def _navigate_to_heading(self, fragment: str) -> None:
         if self.path is not None:
@@ -1166,7 +1047,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
                 self.document_generation += 1
                 self._prepare_document_presentation()
                 self.webview.load_html(document.html, path.as_uri())
-                self._populate_outline(document.headings)
+                self.outline.populate(document.headings)
 
         self._capture_position(display)
         return False
@@ -1208,7 +1089,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
                 LOG.exception("Could not monitor %s", path)
                 self.show_error("Could not monitor the Markdown document.", str(error))
         self.webview.load_html(document.html, path.as_uri())
-        self._populate_outline(document.headings)
+        self.outline.populate(document.headings)
         if changed_while_opening:
             self._schedule_reload()
 
