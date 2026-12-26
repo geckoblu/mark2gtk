@@ -100,7 +100,8 @@ export PYTHONPATH="$(realpath ../mark2/src)${PYTHONPATH:+:$PYTHONPATH}"
 
 For development, use a sibling `../mark2` checkout so changes to mark2 are
 available to the viewer and its tests immediately. The local VS Code launch
-configuration uses this checkout with `/usr/bin/python3`.
+configuration uses this checkout with `/usr/bin/python3`. The search bar and
+its WebKit search controller are implemented in `src/mark2gtk/search.py`.
 
 To install the `mark2view` and `mark2viewer` commands in a virtual environment
 that can access the system's GTK and Python packages:

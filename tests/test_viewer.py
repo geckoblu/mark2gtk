@@ -967,33 +967,33 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
         )
 
         document_pane = window.content.get_child2()
-        self.assertIs(window.find_bar.get_parent(), document_pane)
-        self.assertIs(document_pane.get_children()[-1], window.find_bar)
-        self.assertFalse(window.find_bar.get_visible())
+        self.assertIs(window.search.find_bar.get_parent(), document_pane)
+        self.assertIs(document_pane.get_children()[-1], window.search.find_bar)
+        self.assertFalse(window.search.find_bar.get_visible())
         self.assertEqual(
-            window.find_next_button.get_size_request(),
-            window.find_previous_button.get_size_request(),
+            window.search.find_next_button.get_size_request(),
+            window.search.find_previous_button.get_size_request(),
         )
-        self.assertIsNone(window.find_close_button.get_label())
+        self.assertIsNone(window.search.find_close_button.get_label())
         self.assertEqual(
-            window.find_close_button.get_image().get_icon_name()[0],
+            window.search.find_close_button.get_image().get_icon_name()[0],
             "xsi-window-close-symbolic",
         )
 
         window.document_loaded = True
-        window._update_find_actions()
+        window.search.update_actions()
         self.assertTrue(
             Gtk.accel_groups_activate(
                 window, Gdk.KEY_f, Gdk.ModifierType.CONTROL_MASK
             )
         )
-        self.assertTrue(window.find_bar.get_visible())
-        self.assertTrue(window.find_entry.get_visible())
+        self.assertTrue(window.search.find_bar.get_visible())
+        self.assertTrue(window.search.find_entry.get_visible())
         window.show_all()
-        self.assertFalse(window.find_regex_button.get_visible())
-        self.assertFalse(window.find_whole_word_button.get_visible())
-        self.assertTrue(window.find_case_button.get_visible())
-        self.assertTrue(window.find_wrap_button.get_visible())
+        self.assertFalse(window.search.find_regex_button.get_visible())
+        self.assertFalse(window.search.find_whole_word_button.get_visible())
+        self.assertTrue(window.search.find_case_button.get_visible())
+        self.assertTrue(window.search.find_wrap_button.get_visible())
 
     def test_find_searches_case_insensitively_and_updates_status(self):
         """Search current text, expose result navigation, and clear on close."""
@@ -1001,60 +1001,60 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
         self.addCleanup(window.destroy)
         window.document_loaded = True
         controller = Mock()
-        window.find_controller = controller
-        self.assertFalse(window.find_regex_button.get_active())
-        self.assertFalse(window.find_case_button.get_active())
-        self.assertFalse(window.find_whole_word_button.get_active())
-        self.assertTrue(window.find_wrap_button.get_active())
+        window.search.find_controller = controller
+        self.assertFalse(window.search.find_regex_button.get_active())
+        self.assertFalse(window.search.find_case_button.get_active())
+        self.assertFalse(window.search.find_whole_word_button.get_active())
+        self.assertTrue(window.search.find_wrap_button.get_active())
         self.assertEqual(
-            window.find_regex_button.get_image().get_icon_name()[0],
+            window.search.find_regex_button.get_image().get_icon_name()[0],
             "xsi-use-regex-symbolic",
         )
         self.assertEqual(
-            window.find_case_button.get_image().get_icon_name()[0],
+            window.search.find_case_button.get_image().get_icon_name()[0],
             "xsi-text-case-symbolic",
         )
         self.assertEqual(
-            window.find_whole_word_button.get_image().get_icon_name()[0],
+            window.search.find_whole_word_button.get_image().get_icon_name()[0],
             "xsi-search-entire-word-symbolic",
         )
         self.assertEqual(
-            window.find_wrap_button.get_image().get_icon_name()[0],
+            window.search.find_wrap_button.get_image().get_icon_name()[0],
             "xsi-search-wrap-symbolic",
         )
-        window.find_entry.set_text("Needle")
+        window.search.find_entry.set_text("Needle")
         controller.search_finish.assert_not_called()
-        window._search_document()
+        window.search.search_document()
 
         controller.search.assert_called_once_with(
             "Needle",
             WebKit2.FindOptions.CASE_INSENSITIVE | WebKit2.FindOptions.WRAP_AROUND,
             1000,
         )
-        window._on_find_found(controller, 26)
-        self.assertEqual(window.find_status.get_text(), "1 of 26")
-        self.assertTrue(window.find_next_item.get_sensitive())
-        self.assertTrue(window.find_previous_item.get_sensitive())
-        window.find_next_item.activate()
-        self.assertEqual(window.find_status.get_text(), "1 of 26")
-        window._on_find_found(controller, 1)
-        self.assertEqual(window.find_status.get_text(), "2 of 26")
-        window.find_previous_item.activate()
-        window._on_find_found(controller, 1)
-        self.assertEqual(window.find_status.get_text(), "1 of 26")
+        window.search._on_find_found(controller, 26)
+        self.assertEqual(window.search.find_status.get_text(), "1 of 26")
+        self.assertTrue(window.search.find_next_item.get_sensitive())
+        self.assertTrue(window.search.find_previous_item.get_sensitive())
+        window.search.find_next_item.activate()
+        self.assertEqual(window.search.find_status.get_text(), "1 of 26")
+        window.search._on_find_found(controller, 1)
+        self.assertEqual(window.search.find_status.get_text(), "2 of 26")
+        window.search.find_previous_item.activate()
+        window.search._on_find_found(controller, 1)
+        self.assertEqual(window.search.find_status.get_text(), "1 of 26")
         controller.search_next.assert_called_once_with()
         controller.search_previous.assert_called_once_with()
-        self.assertEqual(window.find_history, ["Needle"])
+        self.assertEqual(window.search.find_history, ["Needle"])
 
-        window._on_find_failed(controller)
-        self.assertEqual(window.find_status.get_text(), "0 of 0")
+        window.search._on_find_failed(controller)
+        self.assertEqual(window.search.find_status.get_text(), "0 of 0")
         self.assertTrue(
-            window._on_find_key_press(
-                window.find_entry, Mock(keyval=Gdk.KEY_Escape)
+            window.search._on_find_key_press(
+                window.search.find_entry, Mock(keyval=Gdk.KEY_Escape)
             )
         )
-        self.assertFalse(window.find_bar.get_visible())
-        self.assertEqual(window.find_entry.get_text(), "")
+        self.assertFalse(window.search.find_bar.get_visible())
+        self.assertEqual(window.search.find_entry.get_text(), "")
         controller.search_finish.assert_called()
 
     def test_find_options_affect_search_and_validate_python_regex(self):
@@ -1062,24 +1062,24 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
         self.addCleanup(window.destroy)
         window.document_loaded = True
         controller = Mock()
-        window.find_controller = controller
-        window.find_entry.set_text("Needle")
+        window.search.find_controller = controller
+        window.search.find_entry.set_text("Needle")
 
-        window.find_case_button.set_active(True)
-        window.find_whole_word_button.set_active(True)
-        window.find_wrap_button.set_active(False)
-        window._search_document()
+        window.search.find_case_button.set_active(True)
+        window.search.find_whole_word_button.set_active(True)
+        window.search.find_wrap_button.set_active(False)
+        window.search.search_document()
         controller.search.assert_called_with(
             "Needle",
             WebKit2.FindOptions.AT_WORD_STARTS,
             1000,
         )
 
-        window.find_regex_button.set_active(True)
-        window.find_entry.set_text("[")
-        window.find_search_pending = False
-        window._search_document()
-        self.assertEqual(window.find_status.get_text(), "Invalid regular expression")
+        window.search.find_regex_button.set_active(True)
+        window.search.find_entry.set_text("[")
+        window.search.find_search_pending = False
+        window.search.search_document()
+        self.assertEqual(window.search.find_status.get_text(), "Invalid regular expression")
 
     def test_find_controller_finds_rendered_document_text(self):
         """Search case-insensitively in the rendered open document."""
@@ -1093,33 +1093,63 @@ class ViewMenuTests(unittest.TestCase):  # pylint: disable=too-many-public-metho
         self.wait_for(lambda: window.document_ready)
 
         found_events = []
-        window.find_controller.connect(
+        window.search.find_controller.connect(
             "found-text", lambda *_args: found_events.append(True)
         )
-        window._show_find_bar()
-        window.find_entry.set_text("needle")
+        window.search.show()
+        window.search.find_entry.set_text("needle")
         self.wait_for(
-            lambda: window.find_status.get_text() == "1 of 2" and found_events
+            lambda: window.search.find_status.get_text() == "1 of 2" and found_events
         )
 
         found_events.clear()
-        window._find_next()
+        window.search.next()
         self.wait_for(lambda: found_events)
-        self.assertEqual(window.find_status.get_text(), "2 of 2")
+        self.assertEqual(window.search.find_status.get_text(), "2 of 2")
         found_events.clear()
-        window._find_next()
+        window.search.next()
         self.wait_for(lambda: found_events)
-        self.assertEqual(window.find_status.get_text(), "1 of 2")
+        self.assertEqual(window.search.find_status.get_text(), "1 of 2")
         found_events.clear()
-        window._find_previous()
+        window.search.previous()
         self.wait_for(lambda: found_events)
-        self.assertEqual(window.find_status.get_text(), "2 of 2")
+        self.assertEqual(window.search.find_status.get_text(), "2 of 2")
 
-        window._close_find_bar()
-        self.assertEqual(window.find_history, ["needle"])
-        window._show_find_bar()
-        window.find_combo.set_active(0)
-        self.wait_for(lambda: window.find_status.get_text() == "1 of 2")
+        window.search.close()
+        self.assertEqual(window.search.find_history, ["needle"])
+        window.search.show()
+        window.search.find_combo.set_active(0)
+        self.wait_for(lambda: window.search.find_status.get_text() == "1 of 2")
+
+    def test_find_survives_reload_and_closes_on_document_switch(self):
+        """Retain a query on reload, but close it when opening another document."""
+        document = self.settings_file.parent.parent / "search-reload.md"
+        other = document.with_name("search-other.md")
+        document.write_text("Needle and needle", encoding="utf-8")
+        other.write_text("Other document", encoding="utf-8")
+        window = Viewer(self.app)
+        self.addCleanup(window.destroy)
+        window.show_all()
+        window.restore_view_settings()
+        window.open_path(document)
+        self.wait_for(lambda: window.document_ready)
+        window.search.show()
+        window.search.find_entry.set_text("needle")
+        self.wait_for(lambda: window.search.find_status.get_text() == "1 of 2")
+
+        generation = window.document_generation
+        window._reload_modified_file()
+        self.wait_for(
+            lambda: window.document_generation > generation
+            and window.document_ready
+            and window.search.find_status.get_text() == "1 of 2"
+        )
+        self.assertTrue(window.search.find_bar.get_visible())
+        window.open_path(other)
+        self.wait_for(lambda: window.path == other and window.document_ready)
+        self.assertFalse(window.search.find_bar.get_visible())
+        self.assertEqual(window.search.find_entry.get_text(), "")
+        self.assertEqual(window.search.find_history, ["needle"])
 
     def test_recents_menu_lists_paths_and_opens_selected_file(self):
         """Show recent basenames with full-path tooltips and open a selection."""

@@ -5,7 +5,6 @@
 import argparse
 import json
 import logging
-import re
 import sys
 from pathlib import Path
 from urllib.parse import urldefrag
@@ -26,6 +25,7 @@ from gi.repository import (
 
 from mark2.api import HTMLDocument  # pylint: disable=wrong-import-position
 from mark2gtk.render import RenderWorker  # pylint: disable=wrong-import-position
+from mark2gtk.search import Search  # pylint: disable=wrong-import-position
 from mark2gtk.settings import (
     Settings,
     ViewSetting,
@@ -47,28 +47,6 @@ ZOOM_ORIGINAL_ICONS = (
     "zoom-original-symbolic",
     "zoom-original",
 )
-SEARCH_MAX_MATCH_COUNT = 1000
-FIND_REGEX_ICONS = (
-    "xsi-use-regex-symbolic",
-    "edit-find-symbolic",
-    "edit-find",
-)
-FIND_CASE_ICONS = (
-    "xsi-text-case-symbolic",
-    "format-text-bold-symbolic",
-    "format-text-bold",
-)
-FIND_WHOLE_WORD_ICONS = (
-    "xsi-search-entire-word-symbolic",
-    "edit-find-symbolic",
-    "edit-find",
-)
-FIND_WRAP_ICONS = (
-    "xsi-search-wrap-symbolic",
-    "view-refresh-symbolic",
-    "view-refresh",
-)
-
 SIDE_PANE_ICONS = (
     "xsi-sidebar-show-symbolic",
     "view-sidebar-symbolic",
@@ -150,28 +128,9 @@ def button_icon(screen, *names: str) -> Gtk.Image:
 class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attributes
     """Display Markdown documents rendered by mark2."""
 
-    find_query: str
-    find_history: list[str]
-    find_current_match: int
-    find_match_count: int
-    find_search_pending: bool
-    find_more_matches: bool
-    find_search_source_id: int
-    find_controller: WebKit2.FindController
     find_item: Gtk.MenuItem
     find_next_item: Gtk.MenuItem
     find_previous_item: Gtk.MenuItem
-    find_bar: Gtk.Box
-    find_combo: Gtk.ComboBoxText
-    find_entry: Gtk.Entry
-    find_status: Gtk.Label
-    find_close_button: Gtk.Button
-    find_previous_button: Gtk.Button
-    find_next_button: Gtk.Button
-    find_regex_button: Gtk.ToggleButton
-    find_case_button: Gtk.ToggleButton
-    find_whole_word_button: Gtk.ToggleButton
-    find_wrap_button: Gtk.ToggleButton
 
     def __init__(self, application: Gtk.Application):
         super().__init__(application=application, title="mark2view")
@@ -224,7 +183,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self.add_zoom_toolbar()
         layout.pack_start(self.toolbar, False, False, 0)
         self._add_document_view(layout)
-        self._update_find_actions()
+        self.search.update_actions()
 
     def _load_view_settings(self) -> dict[str, bool]:
         """Load visibility preferences or retain the visible defaults."""
@@ -303,30 +262,20 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
 
     def _add_edit_menu(self) -> None:
         """Create document search actions and their keyboard shortcuts."""
-        self.find_query = ""
-        self.find_history = []
-        self.find_current_match = self.find_match_count = 0
-        self.find_search_pending = False
-        self.find_more_matches = False
-        self.find_search_source_id = 0
-        self.find_regex_match_count = None
         edit_item = Gtk.MenuItem(label="Edit")
         edit_menu = Gtk.Menu()
         edit_item.set_submenu(edit_menu)
         self.menu_bar.append(edit_item)
 
         self.find_item = Gtk.MenuItem(label="Find…")
-        self.find_item.connect("activate", self._show_find_bar)
         edit_menu.append(self.find_item)
         self._add_shortcut(self.find_item, "<Primary>f")
 
         self.find_next_item = Gtk.MenuItem(label="Find Next")
-        self.find_next_item.connect("activate", self._find_next)
         edit_menu.append(self.find_next_item)
         self._add_shortcut(self.find_next_item, "<Primary>g")
 
         self.find_previous_item = Gtk.MenuItem(label="Find Previous")
-        self.find_previous_item.connect("activate", self._find_previous)
         edit_menu.append(self.find_previous_item)
         self._add_shortcut(self.find_previous_item, "<Primary><Shift>g")
 
@@ -342,9 +291,15 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
             raise RuntimeError("Could not register the reading-position handler")
         self.webview = WebKit2.WebView(user_content_manager=manager)
         self.webview.get_settings().set_enable_javascript(False)
-        self.find_controller = self.webview.get_find_controller()
-        self.find_controller.connect("found-text", self._on_find_found)
-        self.find_controller.connect("failed-to-find-text", self._on_find_failed)
+        self.search = Search(
+            self.webview,
+            (self.find_item, self.find_next_item, self.find_previous_item),
+            lambda: (self.path, self.document_loaded, self.destroyed),
+            button_icon,
+        )
+        self.find_item.connect("activate", self.search.show)
+        self.find_next_item.connect("activate", self.search.next)
+        self.find_previous_item.connect("activate", self.search.previous)
         self.webview.connect("decide-policy", self.on_decide_policy)
         self.webview.connect("load-changed", self._on_load_changed)
         self.webview.connect("notify::zoom-level", self._on_zoom_changed)
@@ -410,78 +365,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         document_view.add_overlay(self.document_loading)
         container.pack_start(document_view, True, True, 0)
 
-        self.find_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.find_bar.set_border_width(6)
-        self.find_combo = Gtk.ComboBoxText.new_with_entry()
-        self.find_combo.set_entry_text_column(0)
-        self.find_entry = self.find_combo.get_child()
-        self.find_entry.set_placeholder_text("Find in document")
-        self.find_entry.connect("changed", self._on_find_changed)
-        self.find_entry.connect("activate", self._find_next)
-        self.find_entry.connect("key-press-event", self._on_find_key_press)
-
-        find_options = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-
-        self.find_regex_button = Gtk.ToggleButton()
-        self.find_regex_button.set_image(
-            button_icon(self.get_screen(), *FIND_REGEX_ICONS)
-        )
-        self.find_regex_button.set_tooltip_text("Regular expression")
-        self.find_regex_button.connect("toggled", self._on_find_option_changed)
-        self.find_regex_button.set_no_show_all(True)
-        find_options.pack_start(self.find_regex_button, False, False, 0)
-
-        self.find_case_button = Gtk.ToggleButton()
-        self.find_case_button.set_image(
-            button_icon(self.get_screen(), *FIND_CASE_ICONS)
-        )
-        self.find_case_button.set_tooltip_text("Case sensitive")
-        self.find_case_button.connect("toggled", self._on_find_option_changed)
-        find_options.pack_start(self.find_case_button, False, False, 0)
-
-        self.find_whole_word_button = Gtk.ToggleButton()
-        self.find_whole_word_button.set_image(
-            button_icon(self.get_screen(), *FIND_WHOLE_WORD_ICONS)
-        )
-        self.find_whole_word_button.set_tooltip_text("Whole word")
-        self.find_whole_word_button.connect("toggled", self._on_find_option_changed)
-        self.find_whole_word_button.set_no_show_all(True)
-        find_options.pack_start(self.find_whole_word_button, False, False, 0)
-
-        self.find_wrap_button = Gtk.ToggleButton()
-        self.find_wrap_button.set_image(
-            button_icon(self.get_screen(), *FIND_WRAP_ICONS)
-        )
-        self.find_wrap_button.set_tooltip_text("Wrap")
-        self.find_wrap_button.set_active(True)
-        self.find_wrap_button.connect("toggled", self._on_find_option_changed)
-        find_options.pack_start(self.find_wrap_button, False, False, 0)
-        self.find_bar.pack_start(find_options, False, False, 0)
-
-        self.find_bar.pack_start(self.find_combo, True, True, 0)
-
-        self.find_status = Gtk.Label()
-        self.find_bar.pack_start(self.find_status, False, False, 0)
-
-        self.find_next_button = Gtk.Button(label="Next")
-        self.find_next_button.set_size_request(80, -1)
-        self.find_next_button.connect("clicked", self._find_next)
-        self.find_bar.pack_start(self.find_next_button, False, False, 0)
-        self.find_previous_button = Gtk.Button(label="Previous")
-        self.find_previous_button.set_size_request(80, -1)
-        self.find_previous_button.connect("clicked", self._find_previous)
-        self.find_bar.pack_start(self.find_previous_button, False, False, 0)
-        self.find_close_button = Gtk.Button.new_from_icon_name(
-            "xsi-window-close-symbolic", Gtk.IconSize.BUTTON
-        )
-        self.find_close_button.set_tooltip_text("Close search")
-        self.find_close_button.connect("clicked", self._close_find_bar)
-        self.find_bar.pack_start(self.find_close_button, False, False, 0)
-
-        self.find_bar.show_all()
-        self.find_bar.hide()
-        self.find_bar.set_no_show_all(True)
-        container.pack_start(self.find_bar, False, False, 0)
+        container.pack_start(self.search.find_bar, False, False, 0)
         return container
 
     def add_view_menu(self) -> None:
@@ -552,215 +436,6 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         original_size.connect("activate", self.on_original_size)
         view_menu.append(original_size)
         self._add_shortcut(original_size, "<Primary>0")
-
-    def _update_find_actions(self) -> None:
-        available = self.document_loaded and not self.destroyed
-        has_results = (
-            available and not self.find_search_pending and self.find_match_count > 0
-        )
-        self.find_item.set_sensitive(available)
-        self.find_next_item.set_sensitive(has_results)
-        self.find_previous_item.set_sensitive(has_results)
-        self.find_next_button.set_sensitive(has_results)
-        self.find_previous_button.set_sensitive(has_results)
-
-    def _show_find_bar(self, _item=None) -> None:
-        if not self.document_loaded or self.destroyed:
-            return
-        self.find_bar.show()
-        self.find_entry.grab_focus()
-        self.find_entry.select_region(0, -1)
-
-    def _close_find_bar(self, _widget=None) -> None:
-        self._remember_find_query()
-        if self.find_search_source_id:
-            GLib.source_remove(self.find_search_source_id)
-            self.find_search_source_id = 0
-        self.find_controller.search_finish()
-        self.find_query = ""
-        self.find_current_match = self.find_match_count = 0
-        self.find_search_pending = False
-        self.find_more_matches = False
-        self.find_entry.set_text("")
-        self.find_status.set_text("")
-        self.find_bar.hide()
-        self._update_find_actions()
-        self.webview.grab_focus()
-
-    def _on_find_key_press(self, _entry, event) -> bool:
-        if event.keyval == Gdk.KEY_Escape:
-            self._close_find_bar()
-            return True
-        return False
-
-    def _on_find_changed(self, entry: Gtk.Entry) -> None:
-        self.find_query = entry.get_text()
-        self.find_current_match = self.find_match_count = 0
-        self.find_regex_match_count = None
-        self.find_search_pending = bool(self.find_query and self.document_loaded)
-        self.find_more_matches = False
-        if self.find_search_source_id:
-            GLib.source_remove(self.find_search_source_id)
-            self.find_search_source_id = 0
-        if not self.find_query or not self.document_loaded:
-            self.find_controller.search_finish()
-            self.find_search_pending = False
-            self.find_status.set_text("")
-        else:
-            self.find_search_source_id = GLib.timeout_add(150, self._run_find_search)
-        self._update_find_actions()
-
-    def _on_find_option_changed(self, _button: Gtk.ToggleButton) -> None:
-        if self.find_query:
-            self.find_current_match = self.find_match_count = 0
-            self.find_regex_match_count = None
-            if self.find_search_source_id:
-                GLib.source_remove(self.find_search_source_id)
-                self.find_search_source_id = 0
-            self.find_search_pending = True
-            self.find_search_source_id = GLib.timeout_add(150, self._run_find_search)
-            self._update_find_actions()
-
-    def _get_find_options(self) -> WebKit2.FindOptions:
-        options = WebKit2.FindOptions.NONE
-        if not self.find_case_button.get_active():
-            options |= WebKit2.FindOptions.CASE_INSENSITIVE
-        if self.find_whole_word_button.get_active():
-            options |= WebKit2.FindOptions.AT_WORD_STARTS
-        if self.find_wrap_button.get_active():
-            options |= WebKit2.FindOptions.WRAP_AROUND
-        return options
-
-    def _run_find_search(self) -> bool:
-        self.find_search_source_id = 0
-        self._search_document()
-        return False
-
-    def _search_document(self) -> None:
-        if not self.find_query or not self.document_loaded:
-            return
-        if self.find_search_source_id:
-            GLib.source_remove(self.find_search_source_id)
-            self.find_search_source_id = 0
-        self.find_search_pending = True
-        options = self._get_find_options()
-
-        search_text = self.find_query
-        if self.find_regex_button.get_active():
-            flags = 0 if self.find_case_button.get_active() else re.IGNORECASE
-            pattern_text = (
-                rf"\b(?:{self.find_query})\b"
-                if self.find_whole_word_button.get_active()
-                else self.find_query
-            )
-            try:
-                pattern = re.compile(pattern_text, flags)
-            except re.error as error:
-                self.find_search_pending = False
-                self.find_status.set_text("Invalid regular expression")
-                self.find_controller.search_finish()
-                self._update_find_actions()
-                return
-
-            if self.path is not None:
-                try:
-                    text = self.path.read_text(encoding="utf-8")
-                    matches = list(pattern.finditer(text))
-                    if matches:
-                        search_text = matches[0].group(0)
-                        self.find_regex_match_count = len(matches)
-                    else:
-                        self.find_regex_match_count = 0
-                        self.find_search_pending = False
-                        self.find_current_match = self.find_match_count = 0
-                        self.find_status.set_text("0 of 0")
-                        self.find_controller.search_finish()
-                        self._update_find_actions()
-                        return
-                except (OSError, UnicodeDecodeError):
-                    self.find_regex_match_count = None
-
-        self.find_controller.search(search_text, options, SEARCH_MAX_MATCH_COUNT)
-
-    def _on_find_found(self, _controller, match_count: int) -> None:
-        if not self.find_query:
-            return
-        if self.find_search_pending:
-            self.find_search_pending = False
-            if not self.find_match_count:
-                self.find_more_matches = match_count > SEARCH_MAX_MATCH_COUNT
-                if self.find_regex_match_count is not None:
-                    self.find_match_count = min(
-                        self.find_regex_match_count, SEARCH_MAX_MATCH_COUNT
-                    )
-                    self.find_more_matches = (
-                        self.find_regex_match_count > SEARCH_MAX_MATCH_COUNT
-                    )
-                else:
-                    self.find_match_count = min(match_count, SEARCH_MAX_MATCH_COUNT)
-        if not self.find_current_match:
-            self.find_current_match = 1
-        self._show_find_position()
-        self._update_find_actions()
-
-    def _on_find_failed(self, _controller) -> None:
-        if self.find_query:
-            self.find_current_match = self.find_match_count = 0
-            self.find_search_pending = False
-            self.find_more_matches = False
-            self._show_find_position()
-            self._update_find_actions()
-
-    def _show_find_position(self) -> None:
-        if not self.find_search_pending:
-            total = (
-                f"{self.find_match_count}+"
-                if self.find_more_matches
-                else str(self.find_match_count)
-            )
-            self.find_status.set_text(f"{self.find_current_match} of {total}")
-
-    def _remember_find_query(self) -> None:
-        query = self.find_entry.get_text().strip()
-        if query and query not in self.find_history:
-            self.find_history.append(query)
-            self.find_combo.append_text(query)
-
-    def _find_next(self, _widget=None) -> None:
-        if self.find_entry.get_text() != self.find_query:
-            self._on_find_changed(self.find_entry)
-            self._search_document()
-            return
-        if self.find_search_source_id:
-            self._search_document()
-            return
-        if self.find_query and self.find_match_count and not self.find_search_pending:
-            self._remember_find_query()
-            self.find_current_match = (
-                self.find_current_match % self.find_match_count + 1
-            )
-            self.find_search_pending = True
-            self._show_find_position()
-            self._update_find_actions()
-            self.find_controller.search_next()
-
-    def _find_previous(self, _widget=None) -> None:
-        if self.find_entry.get_text() != self.find_query:
-            self._on_find_changed(self.find_entry)
-            self._search_document()
-            return
-        if self.find_search_source_id:
-            self._search_document()
-            return
-        if self.find_query and self.find_match_count and not self.find_search_pending:
-            self._remember_find_query()
-            self.find_current_match = (
-                self.find_current_match - 2
-            ) % self.find_match_count + 1
-            self.find_search_pending = True
-            self._show_find_position()
-            self._update_find_actions()
-            self.find_controller.search_previous()
 
     def add_zoom_toolbar(self) -> None:
         """Add right-aligned zoom controls to the toolbar."""
@@ -1072,7 +747,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self._capture_window_state()
         self._restore_outline_scroll()
         if self.document_loaded:
-            self._restore_reading_position(self._search_document)
+            self._restore_reading_position(self.search.search_document)
 
     def on_zoom(self, _item: Gtk.Widget, factor: float) -> None:
         """Adjust the document zoom within usable bounds."""
@@ -1149,9 +824,9 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         if event != WebKit2.LoadEvent.FINISHED or self.path is None or self.destroyed:
             return
         self.document_loaded = True
-        self._update_find_actions()
+        self.search.update_actions()
         if self.window_restore_phase is None:
-            self._restore_reading_position(self._search_document)
+            self._restore_reading_position(self.search.search_document)
 
     def _restore_reading_position(
         self, completed: Callable[[], None] | None = None
@@ -1234,9 +909,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
         self.destroyed = True
         self.render_worker.close()
         self._stop_pending_monitor()
-        if self.find_search_source_id:
-            GLib.source_remove(self.find_search_source_id)
-            self.find_search_source_id = 0
+        self.search.stop()
         if self.document_presentation_source_id:
             GLib.source_remove(self.document_presentation_source_id)
             self.document_presentation_source_id = 0
@@ -1489,12 +1162,7 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
             elif self.path == path:
                 self.document_ready = False
                 self.document_loaded = False
-                self.find_controller.search_finish()
-                self.find_current_match = self.find_match_count = 0
-                self.find_search_pending = False
-                self.find_more_matches = False
-                self.find_status.set_text("")
-                self._update_find_actions()
+                self.search.document_reloading()
                 self.document_generation += 1
                 self._prepare_document_presentation()
                 self.webview.load_html(document.html, path.as_uri())
@@ -1505,10 +1173,10 @@ class Viewer(Gtk.ApplicationWindow):  # pylint: disable=too-many-instance-attrib
 
     def _display_document(self, path: Path, document: HTMLDocument) -> None:
         self._stop_watching()
-        self._close_find_bar()
+        self.search.close()
         self.document_ready = False
         self.document_loaded = False
-        self._update_find_actions()
+        self.search.update_actions()
         self.document_generation += 1
         self.displayed_request = self.open_request
         self.reload_after_open = False
